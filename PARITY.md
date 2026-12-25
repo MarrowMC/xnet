@@ -5,7 +5,7 @@
 - **Pinned Commit SHA:** `8ba5f863a30b9007c3c88b4a2e91cd2cfae2d846`
 - **Upstream License:** MIT (`LICENSE-UPSTREAM`, blob `853b46db127831eb9f8e8a7a8576e41c98619be4`)
 - **Standalone Compat Reference:** `https://github.com/McJtyMods/RFToolsBase` (`26.3_neo`, commit `575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT, `LICENSE-RFTOOLSBASE`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+` / `e7bb5f0f+`, `SDK_SCHEMA_HASH = 0x726AA560EC18A9F7`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
 - **Resource namespace:** `xnet` (matches upstream `XNet.MODID`)
 
 ## Summary
@@ -63,7 +63,7 @@
 | Double-click 5-second block highlight from `GuiController` | `done` | `HIGHLIGHT_TICKS = 100`, `BEAM_NO_DEPTH` pulsing box |
 | `GuiController` `Up`/`Down` nav, search highlight (block & connector name), confirm-remove modal, two-step `Escape` | `done` | `Ctrl+C` / `Ctrl+V` wired to real OS clipboard |
 | Copy/Paste connector & whole-channel JSON (OS clipboard up to `2 MiB`) | `done` | `Ui.get_clipboard` (256 KiB chunked read) + `Ui.set_clipboard_large`, `32 KiB` paced `PasteChunk`/`JsonClipChunk` transport, `calculate_matching_score`, `unsidedBlocks`, `controllerMaxPaste`, fail-closed malformed JSON; verified live with `21,322 B` channel copy/paste and `not-json{` rejection |
-| Persistence (`XNSV` v1, CRC-32, `BlobId`/`NetworkId`/`ConsumerId`, `MCP1` pinning, no ghost screens) | `done` | Fail-closed on truncation, bad header, or CRC mismatch |
+| Persistence (`XNSV` v1, CRC-32, `BlobId`/`NetworkId`/`ConsumerId`, `MCP1` pinning, no ghost screens) | `done` | Fail-closed on truncation, bad header, or CRC mismatch; optional `SAVE_FLAG_PENDING_DROPS` (`1`) retry queue omitted when empty |
 | Cross-mod `PortBus` interop (`storagedrawers`, `theoneprobe`, `functionalstorage`) | `done` | `port_sync_state` mirrors live RF/FE for `The One Probe`; verified live across all 4 mods |
 | Non-applicable external-mod hooks (`Forestry`, `RFToolsControl`, `RFTools StorageScanner`, `Patchouli`, `WAILA`) | `n/a` | Optional third-party mods not present in standalone Marrow |
 
@@ -79,4 +79,10 @@
   - `tests/e2e/04_coload_top_energy_720p.json` (`xnet` + `theoneprobe`): `32/32` passed.
   - `tests/e2e/05_clipboard_and_facade_shapes_720p.json` (`1280x720`, `guiScale: 2`, `relaunch=true`): `562/562` passed.
   - 4-mod `/xnet testsetup 0 64 0` co-load re-test (post-`#806`): `26/26` and `21/21` passed (`0` `PORT_MIRROR_PUBLISH_FAIL`).
-- **Release status:** `SHIPPED` (`v0.0.1` pre-release, staged for Marrow `v0.3.9`).
+- **`v0.0.2` conservation receipts (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`):**
+  - `marrow check . --strict-wiring`: passed (`1` package, `12` edges, `0` cycles, `0` upward deps, `0` violations).
+  - `marrow test .`: `16/16` passed (adds `conservation_pending_drops_save_roundtrip_and_flags` and `conservation_faults_break_cancel_meta_invalid_and_max_stack`).
+  - `marrow fuse --compile --release`: `2,759,424 B`, `744` assets (`320 c:*` tags), `0` warnings.
+  - `marrow fuzz`: `0` violations and `0` traps across CI seed `0x6D6172726F77` (`200x100`, `fault_rate=0.05`, both `auto` and `strict` oracles; down from `13` violations on `v0.0.1`), stress seed `0xC0FFEE1234567890` (`200x100`, `fault_rate=0.25`), and all `9/9` saved local and CI `repro-*.json` replays.
+  - `tests/e2e/06_conservation_sanity_720p.json` (`1280x720`, `guiScale: 2`, `relaunch=true`, `--strict-input --strict-logs --require-runtime`): `202/202` passed (`0` traps, `0` quarantined).
+- **Release status:** `SHIPPED` (`v0.0.2` pre-release, staged for Marrow `v0.3.9`).

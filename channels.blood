@@ -612,7 +612,10 @@ priv fn move_items_atomic(
         let rem: i64 = got - put
         let back: i64 = any_item_insert(mut w, src, src_face, key, rem, false)
         if back < rem {
-            XnWrite.drop_overflow(src, ItemStack.new(key.hash, key.meta_id, rem - back))
+            let left: ItemStack = ItemStack.new(key.hash, key.meta_id, rem - back)
+            if !XnWrite.drop_overflow(src, left) {
+                XNetWorld.queue_pending_drop(mut w, src, left)
+            }
         }
     }
     put

@@ -989,6 +989,39 @@ pub struct XNetWorld {
     pub rev: u64
     /// Cached `item_hash -> tag_hashes` for `tags_mode` filtering (populated lazily, cleared on reload).
     pub tag_cache: Map<u64, Vec<u64>>
+    /// Persisted retry queue for world item drops rejected by a full command ring or transient fault.
+    pub pending_drops: Vec<PendingDrop>
+}
+
+/// Maximum number of distinct queued `PendingDrop` entries persisted in `XNSV` v1.
+pub const MAX_PENDING_DROPS: u64 = 4096u64
+
+/// One queued in-world item drop awaiting retry.
+@derive(Copy, Eq)
+pub struct PendingDrop {
+    /// World block position to drop at.
+    pub pos: Pos3
+    /// Non-empty, valid item stack to drop.
+    pub stack: ItemStack
+}
+
+/// Appends (or coalesces) a failed world drop into `w.pending_drops`.
+pub fn XNetWorld.queue_pending_drop(mut w: XNetWorld, pos: Pos3, stack: ItemStack) {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+    for i in 0u64..w.pending_drops.len() {
+        if w.pending_drops[i].pos == pos && ItemStack.same_item_and_meta(w.pending_drops[i].stack, stack) {
+            let cur: i64 = w.pending_drops[i].stack.count
+            if cur <= 0x7FFF_FFFFi64 - stack.count {
+                w.pending_drops[i].stack.count = cur + stack.count
+                w.dirty = true
+                return
+            }
+        }
+    }
+    if w.pending_drops.len() < MAX_PENDING_DROPS {
+        w.pending_drops.push(PendingDrop { pos: pos, stack: stack })
+        w.dirty = true
+    }
 }
 
 /// Creates a fresh empty `XNetWorld`.
@@ -1018,6 +1051,7 @@ pub fn XNetWorld.new() -> XNetWorld {
         dirty: false,
         rev: 1u64,
         tag_cache: Map.new<u64, Vec<u64>>(),
+        pending_drops: Vec.new<PendingDrop>(),
     }
 }
 
@@ -1043,6 +1077,7 @@ pub fn XNetWorld.clear_world_data(mut w: XNetWorld) {
     w.dirty = false
     w.rev += 1u64
     w.tag_cache = Map.new<u64, Vec<u64>>()
+    w.pending_drops.clear()
 }
 
 /// Rebuilds all `*_by_pos` and `cable_by_consumer` lookup maps from the dense node vectors.

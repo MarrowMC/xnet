@@ -40,6 +40,8 @@ pub struct ItemCatalog {
     pub fluids: Map<u64, str>
     /// `bucket_item_hash -> fluid_hash` mapping for fluid ghost-slot filters.
     pub bucket_to_fluid: Map<u64, u64>
+    /// Live `max_stack` overrides learned from `WorldRead.player_item_details` / `item_details_for`.
+    pub max_stack_hints: Map<u64, i64>
     /// Whether a host `VCAT` snapshot has been loaded.
     pub vcat_loaded: bool
 }
@@ -52,6 +54,7 @@ pub fn ItemCatalog.new() -> ItemCatalog {
         by_id28: Map.new<u32, u64>(),
         fluids: Map.new<u64, str>(),
         bucket_to_fluid: Map.new<u64, u64>(),
+        max_stack_hints: Map.new<u64, i64>(),
         vcat_loaded: false,
     }
     ItemCatalog.seed_defaults(mut c)
@@ -204,10 +207,19 @@ pub fn ItemCatalog.load_vcat(mut c: ItemCatalog, raw: [u8]) -> u32 {
     added
 }
 
-/// Returns the maximum stack size for `hash` (`64` when unknown).
+/// Records an authoritative `max_stack` (`1..=99`) observed from host item details.
+pub fn ItemCatalog.note_max_stack(mut c: ItemCatalog, hash: u64, ms: i64) {
+    if hash == 0u64 || ms < 1i64 || ms > 99i64 { return }
+    c.max_stack_hints.insert(hash, ms)
+}
+
+/// Returns the maximum stack size for `hash` (preferring live host details, then `VCAT`, else `64`).
 @budget(max_heap_allocs: 0)
 pub fn ItemCatalog.max_stack(c: ItemCatalog, hash: u64) -> i64 {
     if hash == 0u64 { return 64i64 }
+    if c.max_stack_hints.lookup(hash) is .Some(ms) {
+        return ms
+    }
     match c.by_hash.lookup(hash) {
         .Some(idx) => c.items[idx.to_u64()].max_stack,
         .None => 64i64,

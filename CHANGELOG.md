@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Closes all 13 `marrow fuzz` item conservation violations (`11` `self_drop_mismatch`, `1` `retained_unrecovered`, `1` `void`) found by the Marrow `v0.3.9` registry conservation gate on `xnet@0.0.1`.
+- Targets Marrow `v0.3.9` (`sdk: "^0.3.8"`, `include_c_tags: true`, `SDK_SCHEMA_HASH` `0x4300B5E946B6B30F`) on standalone vanilla Minecraft `26.4.1`.
+
+### Item Conservation and Persistence
+
+#### Bug fixes
+
+- **Fail-closed stateful block breaks and facade peels:** Breaking Connectors, Advanced Connectors, Controllers, Routers, Wireless Routers, or peeling Facades now interns `MCP1` metadata and calls `WorldWrite.drop_item_ex` before removing the block or suppressing vanilla drops. When `component_intern` or `drop_item_ex` is rejected (such as a full command ring), the break is cancelled and the block stays intact.
+- **Persisted retry queue for non-cancellable drops:** Added `PendingDrop` and backward-compatible `XNSV` v1 `SAVE_FLAG_PENDING_DROPS` (`1`, omitted when empty so normal saves stay byte-identical). Failed drops from committed/oversized Controller filter spills, carried-cursor refunds, partial slot rollbacks, and channel overflow are queued, pinned across reloads, and retried on server tick, player leave, and shutdown (with orphaned offline session cursors queued during world save).
+- **Transactional GUI slot writes and Survival item consumption:** Replaced unchecked batch inventory flushing with checked, debit-first `set_player_slot` updates for LMB/RMB, shift-click, hotbar swap, drop, double-click gather, Controller filter slots, and carried-cursor refunds. Survival Facade application and Connector Upgrade Kit usage now debit the held item before mutating the block.
+- **Opaque `META_ID_INVALID` protection:** Inventory clicks, hotbar swaps, Controller filter slots, `PortBus` item I/O, and item actions now refuse `META_ID_INVALID` (`0xFFFF_FFFF`) stacks instead of attempting to swap over them and losing the carried stack.
+- **Authoritative `max_stack` syncing:** Synced live per-slot `max_stack` values from `WorldRead.player_item_details` and `WorldRead.item_details_for` into `ItemCatalog` so unstackable items (such as `diamond_pickaxe`) are never merged past `max_stack` during cursor refunds or clicks.
+- **Stale echo-guard and component re-intern fixes:** Tracked `prev_stack` on `PendingSlotWrite` and cleared guards on player leave/join/world load; retried `reintern_all_components` when any `component_intern` call returns `false`; narrowed the committed block-swap guard so real committed removals of matching block IDs are never skipped.
+
 ## 2026-12-26 v0.0.1
 
 ### Highlights

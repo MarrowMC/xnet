@@ -7,6 +7,8 @@ namespace xnet
 pub const SAVE_MAGIC: u32 = 0x5653_4E58u32
 /// Current `XNSV` format version.
 pub const SAVE_VERSION: u16 = 1u16
+/// Optional `XNSV` v1 header flag: trailing `pending_drops` section is present.
+pub const SAVE_FLAG_PENDING_DROPS: u16 = 1u16
 priv const SAVE_MIN_BYTES: u64 = 24u64
 
 /// Failure reason for `decode_world_save`.
@@ -27,7 +29,8 @@ pub fn encode_world_save(w: XNetWorld) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     b.push_u32_le(SAVE_MAGIC)
     b.push_u16_le(SAVE_VERSION)
-    b.push_u16_le(0u16)
+    let has_pd: bool = !w.pending_drops.is_empty()
+    b.push_u16_le(if has_pd { SAVE_FLAG_PENDING_DROPS } else { 0u16 })
     b.push_u32_le(w.next_network_id)
     b.push_u32_le(w.next_consumer_id)
     b.push_u64_le(w.rng_state)
@@ -137,6 +140,19 @@ pub fn encode_world_save(w: XNetWorld) -> Vec<u8> {
         wr_i32(mut b, w.wireless[i].age)
     }
 
+    // 7. Optional pending drops retry queue (omitted when empty for byte-identical v1 saves).
+    if has_pd {
+        let pn: u64 = if w.pending_drops.len() > MAX_PENDING_DROPS { MAX_PENDING_DROPS } else { w.pending_drops.len() }
+        b.push_u32_le(pn.to_u32())
+        for i in 0u64..pn {
+            let pd: PendingDrop = w.pending_drops[i]
+            wr_pos3(mut b, pd.pos)
+            b.push_u64_le(pd.stack.key.hash)
+            b.push_u32_le(pd.stack.key.meta_id)
+            wr_i64(mut b, pd.stack.count)
+        }
+    }
+
     let crc: u32 = std.hash.crc32(b.view_of())
     b.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move b)
@@ -158,7 +174,7 @@ pub fn decode_world_save(raw: [u8], mut w: XNetWorld) -> Result<(), SaveError> {
     let .Some(mag) = rd_u32(body, mut c) else { return .Err(.Truncated) }
     let .Some(ver) = rd_u16(body, mut c) else { return .Err(.Truncated) }
     let .Some(flags) = rd_u16(body, mut c) else { return .Err(.Truncated) }
-    if mag != SAVE_MAGIC || ver != SAVE_VERSION || flags != 0u16 {
+    if mag != SAVE_MAGIC || ver != SAVE_VERSION || (flags & (~SAVE_FLAG_PENDING_DROPS)) != 0u16 {
         return .Err(.BadHeader)
     }
     let .Some(next_net) = rd_u32(body, mut c) else { return .Err(.Truncated) }
@@ -357,6 +373,22 @@ pub fn decode_world_save(raw: [u8], mut w: XNetWorld) -> Result<(), SaveError> {
         }
     }
 
+    let pdrops: Vec<PendingDrop> = Vec.new<PendingDrop>()
+    if (flags & SAVE_FLAG_PENDING_DROPS) != 0u16 {
+        let .Some(pn) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        if pn.to_u64() > MAX_PENDING_DROPS { return .Err(.Corrupt) }
+        for _i in 0u32..pn {
+            let .Some(pp) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+            let .Some(ih) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+            let .Some(im) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+            let .Some(ic) = rd_i64(body, mut c) else { return .Err(.Truncated) }
+            if ih == 0u64 || im == META_ID_INVALID || ic <= 0i64 || ic > 0x7FFF_FFFFi64 {
+                return .Err(.Corrupt)
+            }
+            pdrops.push(PendingDrop { pos: pp, stack: ItemStack.new(ih, im, ic) })
+        }
+    }
+
     if c.pos != body_len { return .Err(.Corrupt) }
 
     // Commit atomically.
@@ -366,6 +398,7 @@ pub fn decode_world_save(raw: [u8], mut w: XNetWorld) -> Result<(), SaveError> {
     w.routers = move routers
     w.wireless_routers = move wrs
     w.wireless = move wlist
+    w.pending_drops = move pdrops
     w.next_network_id = next_net
     w.next_consumer_id = next_con
     w.rng_state = if rng_st == 0u64 { 0x584E_4554_2641_0001u64 } else { rng_st }
