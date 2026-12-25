@@ -72,7 +72,7 @@ pub service XnWrite {
     /// Writes a canonical `BlockState` string at `pos`.
     fn set_block_state_name(pos: Pos3, state_name: str)
     /// Drops an overflow stack in-world (defensive rollback only; never used in normal flow).
-    fn drop_overflow(pos: Pos3, stack: ItemStack)
+    fn drop_overflow(pos: Pos3, stack: ItemStack) -> bool
 }
 
 /// Returns `true` when `block_id` is a vanilla or XNet redstone-connectable block

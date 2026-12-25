@@ -368,10 +368,11 @@ priv layer MockXnWrite(s: std.sync.Shared<std.sync.Mutex<MockEnv>>): XnWrite {
             e.written_states.insert(pos, copy.clone())
         })
     }
-    fn drop_overflow(_pos: Pos3, stack: ItemStack) {
+    fn drop_overflow(_pos: Pos3, stack: ItemStack) -> bool {
         std.sync.Shared.with_mutex<MockEnv, ()>(s, |mut e: MockEnv| {
             e.dropped.push(stack)
         })
+        true
     }
 }
 
@@ -1437,5 +1438,129 @@ test "facade_imitate_shape_slab_stair_fence_and_reload" {
     })
     assert ok_all
     assert last_slab_sid == 501u32
+    std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+}
+
+test "conservation_pending_drops_save_roundtrip_and_flags" {
+    let w: XNetWorld = XNetWorld.new()
+    let empty_raw: Vec<u8> = encode_world_save(w)
+    // Header flags (bytes 6..8) stay 0 when pending_drops is empty (byte-identical XNSV v1).
+    assert wire.get_u16_le(empty_raw.view_of(), 6u64) == 0u16
+
+    let p: Pos3 = pos3(0i32, 4i32, 64i32, -2i32)
+    let dirt_h: u64 = mc_hash("dirt")
+    let fm_h: u64 = xn_hash(ITM_FILTER_MODULE)
+    let fm: FilterModuleData = FilterModuleData.empty()
+    fm.blacklist = true
+    let fmid: u32 = intern_filter_module(mut w.components, fm)
+    assert fmid >= component.BLOOD_META_ID_MIN
+
+    // Coalesces matching (pos, hash, meta_id) and ignores META_ID_INVALID / empty.
+    XNetWorld.queue_pending_drop(mut w, p, ItemStack.new(dirt_h, 0u32, 10i64))
+    XNetWorld.queue_pending_drop(mut w, p, ItemStack.new(dirt_h, 0u32, 22i64))
+    XNetWorld.queue_pending_drop(mut w, p, ItemStack.new(fm_h, fmid, 1i64))
+    XNetWorld.queue_pending_drop(mut w, p, ItemStack.new(dirt_h, META_ID_INVALID, 5i64))
+    XNetWorld.queue_pending_drop(mut w, p, ItemStack.empty())
+    assert w.pending_drops.len() == 2u64
+    assert w.pending_drops[0u64].stack.count == 32i64
+
+    let raw: Vec<u8> = encode_world_save(w)
+    assert wire.get_u16_le(raw.view_of(), 6u64) == SAVE_FLAG_PENDING_DROPS
+
+    let w2: XNetWorld = XNetWorld.new()
+    assert decode_world_save(raw.view_of(), mut w2).is_ok()
+    assert w2.pending_drops.len() == 2u64
+    assert w2.pending_drops[0u64].pos == p && w2.pending_drops[0u64].stack == ItemStack.new(dirt_h, 0u32, 32i64)
+    assert w2.pending_drops[1u64].stack == ItemStack.new(fm_h, fmid, 1i64)
+    assert lookup_filter_module_local(w2.components, fmid).blacklist
+
+    // Unknown header flag bit (with valid recomputed CRC-32) fails closed as BadHeader.
+    let bad_fl: Vec<u8> = encode_world_save(w)
+    let blen: u64 = bad_fl.len() - 4u64
+    bad_fl[6u64] = 0x02u8
+    let ncrc: u32 = std.hash.crc32(bad_fl.view_of()[0u64..blen])
+    wire.put_u32_le(mut bad_fl.view_of_mut(), blen, ncrc)
+    assert decode_world_save(bad_fl.view_of(), mut w2) is .Err(.BadHeader)
+    assert w2.pending_drops.len() == 2u64
+}
+
+test "conservation_faults_break_cancel_meta_invalid_and_max_stack" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.0f64 })
+    let dirt_h: u64 = mc_hash("dirt")
+    let paper_h: u64 = mc_hash("paper")
+    let pick_h: u64 = mc_hash("diamond_pickaxe")
+
+    provide { marrow.SimHost(sim) } {
+        // 1. Stateful drop fails closed on SIM_FAULT_DROP_ITEM and SIM_FAULT_COMPONENT_INTERN.
+        let bx: XnStateBox = new_live_box()
+        let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut bx.inner)
+        let cp: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+        let _ = place_cable(mut sl[0u64].world, cp, .Connector, .Red, 0u32)
+        let cmid: u32 = intern_connector_meta_at(mut sl[0u64].world, 0u64)
+        assert cmid >= component.BLOOD_META_ID_MIN
+        let cstack: ItemStack = ItemStack.new(xn_hash("connector_red"), cmid, 1i64)
+
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_COMPONENT_INTERN, 1u16))
+        assert !try_drop_stack(sl[0u64], cp, cstack)
+        marrow.sim_clear_faults(sim)
+
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, 1u16))
+        assert !try_drop_stack(sl[0u64], cp, cstack)
+        marrow.sim_clear_faults(sim)
+
+        // drop_or_queue retains failed drops and flush_pending_drops drains once cleared.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_DROP_ITEM, marrow.SIM_FAULT_COUNT_ALL))
+        drop_or_queue(mut sl[0u64], cp, ItemStack.new(dirt_h, 0u32, 12i64))
+        assert sl[0u64].world.pending_drops.len() == 1u64
+        flush_pending_drops(mut sl[0u64])
+        assert sl[0u64].world.pending_drops.len() == 1u64
+        marrow.sim_clear_faults(sim)
+        flush_pending_drops(mut sl[0u64])
+        assert sl[0u64].world.pending_drops.is_empty()
+
+        // 2. repro-8: META_ID_INVALID slot refuses swap/pickup/hotbar-swap and never voids carried dirt x64.
+        let inv: PlayerInv = PlayerInv.empty()
+        inv.slots[11u64] = ItemStack { key: ItemKey { hash: paper_h, meta_id: META_ID_INVALID }, count: 1i64 }
+        inv.carried = ItemStack.new(dirt_h, 0u32, 64i64)
+        let fs: [ItemStack; 4] = [ItemStack.empty(); 4]
+        let (d0, _) = apply_player_slot_click(mut inv, sl[0u64].world.catalog, 11u16, WireSlotClick { kind: 1u8, arg: 0u8 }, NO_SLOT, false, mut fs, false)
+        assert ItemStack.is_empty(d0) && inv.dirty_mask == 0u64
+        assert inv.carried == ItemStack.new(dirt_h, 0u32, 64i64)
+        assert inv.slots[11u64].key.meta_id == META_ID_INVALID
+        let inv_left: ItemStack = insert_into_player_inv(mut inv, sl[0u64].world.catalog, NO_SLOT, inv.slots[11u64], true)
+        assert inv_left.count == 1i64 && inv_left.key.meta_id == META_ID_INVALID
+
+        // 3. repro-7: max_stack = 1 diamond_pickaxe never merges into slot 3 on refund_carried_live.
+        ItemCatalog.note_max_stack(mut sl[0u64].world.catalog, pick_h, 1i64)
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, ItemStack.to_handle(ItemStack.new(pick_h, 0u32, 1i64)))
+        refund_carried_live(mut sl[0u64], 1u32, ItemStack.new(pick_h, 0u32, 1i64), NO_SLOT, cp, 5u64)
+        let s3: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 3u16)
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert s3.amount == 1i64 && s0.amount == 1i64
+
+        // 4. SIM_FAULT_SET_PLAYER_SLOT on pickup leaves slot intact and carried empty (no dupe!).
+        assert marrow.WorldWrite.set_player_slot(1u32, 16u16, ItemStack.to_handle(ItemStack.new(dirt_h, 0u32, 64i64)))
+        let _ = place_controller(mut sl[0u64].world, pos3(0i32, 0i32, 64i32, 0i32), FACE_SOUTH)
+        let sess: PlayerSession = PlayerSession {
+            player_id: 1u32, screen_id: SCREEN_CONTROLLER, screen_rev: 1u32,
+            pos: pos3(0i32, 0i32, 64i32, 0i32), locked_slot: NO_SLOT, carried: ItemStack.empty(),
+        }
+        sl[0u64].sessions.insert(1u32, sess)
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_next(marrow.SIM_FAULT_SET_PLAYER_SLOT, 1u16))
+        exec_player_slot_click_live(mut sl[0u64], 1u32, mut sess, 16u16, WireSlotClick { kind: 0u8, arg: 0u8 }, false, 6u64)
+        marrow.sim_clear_faults(sim)
+        assert ItemStack.is_empty(sess.carried)
+        assert marrow.WorldRead.player_slot_get(1u32, 16u16).amount == 64i64
+
+        // 5. Hotbar swap with fault on 2nd AND 3rd writes queues the debited stack (no void, no dupe!).
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM, skip: 1u16, count: 10u16 })
+        exec_player_slot_click_live(mut sl[0u64], 1u32, mut sess, 16u16, WireSlotClick { kind: 5u8, arg: 1u8 }, false, 7u64)
+        marrow.sim_clear_faults(sim)
+        let rem16: i64 = marrow.WorldRead.player_slot_get(1u32, 16u16).amount
+        let rem1: i64 = marrow.WorldRead.player_slot_get(1u32, 1u16).amount
+        let qd: i64 = if sl[0u64].world.pending_drops.len() == 1u64 { sl[0u64].world.pending_drops[0u64].stack.count } else { 0i64 }
+        assert rem16 + rem1 + qd == 64i64
+    }
     std.sync.Shared.release_mutex<marrow.SimState>(move sim)
 }

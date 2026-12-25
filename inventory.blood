@@ -34,7 +34,8 @@ priv fn set_inv_slot(mut inv: PlayerInv, idx: u64, st: ItemStack) {
 
 /// Inserts as much of `st` as possible into player slots `0..36` (skipping `locked_slot`). Returns leftover.
 pub fn insert_into_player_inv(mut inv: PlayerInv, cat: ItemCatalog, locked_slot: u16, st: ItemStack, hotbar_first: bool) -> ItemStack {
-    if ItemStack.is_empty(st) || !ItemKey.is_valid(st.key) { return ItemStack.empty() }
+    if ItemStack.is_empty(st) { return ItemStack.empty() }
+    if !ItemKey.is_valid(st.key) { return st }
     let ms: i64 = ItemCatalog.max_stack(cat, st.key.hash)
     let rem: i64 = st.count
     // Pass 1: merge into existing matching stacks.
@@ -76,7 +77,7 @@ pub fn refund_carried(mut inv: PlayerInv, cat: ItemCatalog, locked_slot: u16, dr
     inv.carried = ItemStack.empty()
     let left: ItemStack = insert_into_player_inv(mut inv, cat, locked_slot, c, true)
     if !ItemStack.is_empty(left) {
-        XnWrite.drop_overflow(drop_pos, left)
+        let _ = XnWrite.drop_overflow(drop_pos, left)
     }
 }
 
@@ -97,6 +98,11 @@ pub fn apply_player_slot_click(
     let si: u64 = slot.to_u64()
     let cur: ItemStack = inv.slots[si]
     let car: ItemStack = inv.carried
+    if (!ItemStack.is_empty(cur) && !ItemKey.is_valid(cur.key))
+        || (!ItemStack.is_empty(car) && !ItemKey.is_valid(car.key))
+    {
+        return (ItemStack.empty(), false)
+    }
     let fm_changed: bool = false
 
     if click.kind == 0u8 || click.kind == 2u8 {
@@ -191,6 +197,8 @@ pub fn apply_player_slot_click(
         let bi: u64 = click.arg.to_u64()
         if bi >= 9u64 || bi == si || bi == locked_slot.to_u64() { return (ItemStack.empty(), false) }
         let other: ItemStack = inv.slots[bi]
+        if !ItemStack.is_empty(other) && !ItemKey.is_valid(other.key) { return (ItemStack.empty(), false) }
+        if ItemStack.is_empty(cur) && ItemStack.is_empty(other) { return (ItemStack.empty(), false) }
         set_inv_slot(mut inv, si, other)
         set_inv_slot(mut inv, bi, cur)
         return (ItemStack.empty(), false)
@@ -246,6 +254,11 @@ pub fn apply_ctrl_filter_slot_click(
     let fi: u64 = slot.to_u64()
     let cur: ItemStack = filter_slots[fi]
     let car: ItemStack = inv.carried
+    if (!ItemStack.is_empty(cur) && !ItemKey.is_valid(cur.key))
+        || (!ItemStack.is_empty(car) && !ItemKey.is_valid(car.key))
+    {
+        return (ItemStack.empty(), false)
+    }
     let fm_h: u64 = xn_hash(ITM_FILTER_MODULE)
 
     if click.kind == 4u8 {
@@ -266,7 +279,8 @@ pub fn apply_ctrl_filter_slot_click(
         let bi: u64 = click.arg.to_u64()
         if bi >= 9u64 { return (ItemStack.empty(), false) }
         let hb: ItemStack = inv.slots[bi]
-        if !ItemStack.is_empty(hb) && (hb.key.hash != fm_h || hb.count != 1i64) {
+        if ItemStack.is_empty(cur) && ItemStack.is_empty(hb) { return (ItemStack.empty(), false) }
+        if !ItemStack.is_empty(hb) && (!ItemKey.is_valid(hb.key) || hb.key.hash != fm_h || hb.count != 1i64) {
             return (ItemStack.empty(), false)
         }
         filter_slots[fi] = hb
