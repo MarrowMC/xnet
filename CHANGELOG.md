@@ -1,0 +1,46 @@
+# Changelog
+
+## 2026-12-26 v0.0.1
+
+### Highlights
+
+- Initial unofficial, clean-room Marrow port of `McJtyMods/XNet` `26.3-10.0.4` (`8ba5f863`, MIT) for standalone vanilla Minecraft `26.4.1`, written from scratch in Blood (requires Marrow `v0.3.9+` / post-`v0.3.8` `main` `e7bb5f0f+`, `SDK_SCHEMA_HASH` `0x726AA560EC18A9F7`).
+- Full functional parity (`28/28` applicable rows in `PARITY.md`, `1` `n/a` for optional external mods): 25 blocks, 27 items, 4 channel types (8 channels per Controller), 39 recipes, 39 recipe advancements, 25 loot tables, 9 tags, 6 native Minecraft screens, 5 `/xnet` commands, 22 config options, and 2 locales (`en_us`, `ko_kr`).
+- Includes standalone MIT `RFToolsBase`-compatible `xnet:machine_frame` (`#c:machine_frames`) and `xnet:filter_module` (`#c:filter_modules`) so every block and Controller filter slot works standalone in Survival, plus `include_c_tags: true` for conventional `#c:*` recipe tags.
+
+### Cables, Connectors, and Facades
+
+#### Improvements
+
+- Added 5 isolated, waterloggable cable colors (Blue, Red, Yellow, Green, and Routing) for Network Cables, Connectors, and Advanced Connectors with chunk-baked multipart models, exact straight/corner/T/cross/end-cap textures, and capped arm ends against non-full-cube facades.
+- Added Advanced Connector per-channel facing overrides (accessing a furnace's top, side, and bottom from a single attached face) and the in-place Connector Upgrade Kit preserving `ConsumerId`, name, enabled sides, energy, facade, and channel settings.
+- Added Facades with `Gpu.set_block_mimic` (full vanilla AO, lighting, and biome tint such as `grass_block`), `marrow:retextured` item models, `WorldWrite.set_block_imitate` (`IMITATE_SHAPE | IMITATE_COLLISION_SHAPE`) for non-full-cube mimics (slabs, stairs, and fences) restored on reload, peel-only breaking, and 20-block x-ray cable wireframes while holding a cable, connector, or facade.
+- Added both `xnet:redstone_proxy` and `xnet:redstone_proxy_upd` (updating, loop-free).
+
+### Channels, Routing, and Interop
+
+#### Improvements
+
+- Added Item, Fluid, Energy, and Logic channels with `@budget(max_heap_allocs: 0)` hot-path helpers, Priority and Round-Robin distribution (including upstream `26.3-10.0.4` skipping of rejecting destinations), 18 ghost filter slots, Blacklist/Tag/Damage/NBT (`MCP1`) matching, 4 numbered Controller Filter Module slots, and atomic rollback.
+- Added 16 logic colors (`OFF` + 15 colors), 4-slot AND-mask gating, 4 `RSMode` settings, 4 sensors per connector (`Off`, `Item`, `Fluid`, `Energy`, `Rs`) with unloaded-chunk color retention, and 12 `LogicFilter` output gates with optional pulse duration (`1..9999` ticks) on Advanced Connectors.
+- Added Routers (up to 6 local networks, wired routing links, loop-safe, configurable `maxPublishedChannels` error state) and Wireless Routers with Antenna Base + 1 Antenna (Tier 1, 100 blocks), 2 Antennas (Tier 2, 500 blocks), or Antenna Dish (infinite, cross-dimension), with public and owner-private scoping.
+- Added cross-mod Marrow `PortBus` interop for `PORT_DOMAIN_ITEM`, `PORT_DOMAIN_FLUID`, and `PORT_DOMAIN_ENERGY` (including live FE mirroring for HUD probes and self-powering without `StateLease` re-entry).
+- Added `XNSV` v1 CRC-32 world persistence and canonical unwrapped `MCP1` stateful block drops.
+
+### Native GUIs, Clipboard, and Commands
+
+#### Improvements
+
+- Added 6 integer-snapped, pixel-art Minecraft screens: Controller (search highlight, `Up`/`Down` navigation, double-click 5-second block highlight, confirm-remove modal, two-step `Escape`), Router, Wireless Router, Connector, Filter Module (30 ghost slots, tags, sneak-right-click container copy), and Config (Mod Menu and `/xnet config`, including a one-click `0 FE Mode` preset).
+- Added real OS clipboard connector and whole-channel JSON copy/paste up to `2 MiB` via `Ui.get_clipboard` and `Ui.set_clipboard_large` (with `CC`/`C`/`Paste` buttons, `Ctrl+C`/`Ctrl+V`, upstream-compatible greedy matching, `controllerMaxPaste`, paced `32 KiB` chunked C2S/S2C transfer for `> 32 KiB` payloads, and strict fail-closed validation on malformed JSON).
+- Added Brigadier `/xnet` commands: `config`, `check`, `rebuild`, `dump`, and standalone `testsetup [x y z]`.
+
+### Known Issues
+
+- Entities dropped vertically onto the top of a `> 1.0`-tall imitated facade (such as a `1.5`-tall fence or wall) pass through the top face on Marrow `e7bb5f0f` because vanilla `BlockStateBase.hasLargeCollisionShape()` is cached from the base block; horizontal collision, narrow side pass-through, and all `<= 1.0`-tall shapes (slabs, stairs) work as expected (tracked in MarrowMC/marrow#827, no `xnet` code change required once fixed in Marrow).
+- `xnet:redstone_proxy` currently receives the same 2-hop neighbor update as `xnet:redstone_proxy_upd` when a connector changes strong redstone power.
+
+### Credits
+
+- Original XNet mod and MIT assets by **McJty** and XNet contributors (`LICENSE-UPSTREAM`).
+- Standalone Machine Frame recipe and Filter Module texture/recipe from `McJtyMods/RFToolsBase` (`LICENSE-RFTOOLSBASE`).

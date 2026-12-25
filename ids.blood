@@ -99,7 +99,7 @@ pub const MAX_MIMIC_BYTES: u64 = 256u64
 /// Maximum UTF-8 bytes of a search bar query.
 pub const MAX_SEARCH_BYTES: u64 = 64u64
 /// Maximum UTF-8 bytes of a single copy/paste JSON payload over `xnet:c2s`.
-pub const MAX_PASTE_JSON_BYTES: u64 = 49_152u64
+pub const MAX_PASTE_JSON_BYTES: u64 = 2_097_152u64
 /// Maximum total cable/connector nodes in one world (defensive cap).
 pub const MAX_CABLE_NODES: u64 = 65_536u64
 /// Maximum total controllers, routers, or wireless routers in one world.

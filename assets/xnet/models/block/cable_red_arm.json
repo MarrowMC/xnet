@@ -53,6 +53,16 @@
             16,
             16
           ]
+        },
+        "north": {
+          "texture": "#particle",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ],
+          "cullface": "north"
         }
       }
     }

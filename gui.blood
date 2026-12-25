@@ -191,10 +191,14 @@ pub struct XnUiState {
     /// When `>= 0`, modal is a confirm dialog to remove channel `modal_confirm_rm_ch`.
     pub modal_confirm_rm_ch: i32
 
-    /// In-session clipboard JSON mirror (also written to OS clipboard via `Ui.set_clipboard` when `<= 16 KiB`).
-    pub clip_json: str
-    /// Pending JSON to push to `Ui.set_clipboard` on the next `on_hud_2d` / `on_client_tick`.
+    /// Pending JSON to push to the OS clipboard via `Ui.set_clipboard_large` (up to `2 MiB`) on the render thread.
     pub pending_clip_out: str
+    /// Active streaming C2S paste upload for `> 32 KiB` JSON payloads.
+    pub pending_paste_tx: Option<PasteChunkTx>
+    /// Next monotonic C2S paste transfer ID.
+    pub next_paste_tx_id: u32
+    /// Client-side reassembler for chunked S2C clipboard JSON downloads.
+    pub s2c_clip_rx: S2cClipRx
 
     /// Router local/remote scroll offsets.
     pub rtr_local_scroll: f32
@@ -258,8 +262,10 @@ pub fn XnUiState.new() -> XnUiState {
         modal_text: "",
         modal_is_error: false,
         modal_confirm_rm_ch: -1i32,
-        clip_json: "",
         pending_clip_out: "",
+        pending_paste_tx: .None,
+        next_paste_tx_id: 0u32,
+        s2c_clip_rx: S2cClipRx.empty(),
         rtr_local_scroll: 0.0f32,
         rtr_remote_scroll: 0.0f32,
         rtr_local: Vec.new<RouterChannelView>(),
@@ -273,7 +279,7 @@ pub fn XnUiState.new() -> XnUiState {
     }
 }
 
-/// Resets per-screen transient UI state (preserving `clip_json` across screen opens in one session).
+/// Resets per-screen transient UI state (OS clipboard persists externally via `Ui.get_clipboard`).
 pub fn XnUiState.reset_screen(mut u: XnUiState) {
     u.text_focused = false
     u.request_blur = true
@@ -304,54 +310,146 @@ pub fn XnUiState.reset_screen(mut u: XnUiState) {
     u.cfg_scroll = 0.0f32
     u.cfg_close_pending = false
     u.outbox.clear()
+    u.pending_paste_tx = .None
 }
 
-/// Triggers a paste of the current clipboard JSON onto the selected connector or channel.
-pub fn ui_trigger_paste_connector(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) {
+/// Chunk size used when reading large OS clipboard payloads via `Ui.get_clipboard` (`256 KiB`).
+priv const CLIPBOARD_READ_CHUNK: u64 = 262_144u64
+
+/// Reads the full UTF-8 OS clipboard (up to `marrow.CLIPBOARD_LARGE_MAX_BYTES = 2 MiB`) via `Ui.get_clipboard`.
+/// Returns `.Err(CLIPBOARD_ERR_DENIED)` when unavailable/denied, `.Err(CLIPBOARD_ERR_TOO_LARGE)` when oversized,
+/// or `.Err(-3)` on invalid UTF-8.
+pub fn read_clipboard_large() -> Result<str, i64> needs { marrow.Ui } {
+    let probe: [u8; 0] = []
+    let total0: i64 = marrow.Ui.get_clipboard(0u32, mut probe)
+    if total0 < 0i64 { return .Err(total0) }
+    if total0 == 0i64 { return .Ok("") }
+    if total0.to_u64() > marrow.CLIPBOARD_LARGE_MAX_BYTES {
+        return .Err(marrow.CLIPBOARD_ERR_TOO_LARGE)
+    }
+    let tlen: u64 = total0.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(tlen, 0u8)
+    let off: u64 = 0u64
+    let retried: bool = false
+    while off < tlen {
+        let rem: u64 = tlen - off
+        let step: u64 = if rem < CLIPBOARD_READ_CHUNK { rem } else { CLIPBOARD_READ_CHUNK }
+        let bm: [u8] = buf.view_of_mut()
+        let got: i64 = marrow.Ui.get_clipboard(off.to_u32(), mut bm[off..(off + step)])
+        if got < 0i64 { return .Err(got) }
+        if got.to_u64() != tlen {
+            if off == 0u64 && !retried && got.to_u64() <= marrow.CLIPBOARD_LARGE_MAX_BYTES {
+                if got == 0i64 { return .Ok("") }
+                retried = true
+                tlen = got.to_u64()
+                buf = Vec.filled<u8>(tlen, 0u8)
+                continue
+            }
+            return .Err(marrow.CLIPBOARD_ERR_DENIED)
+        }
+        off += step
+    }
+    if !std.bytes.is_valid_utf8(buf.view_of()) {
+        return .Err(-3i64)
+    }
+    .Ok(std.text.from_utf8_slice(buf.view_of()) ?? "")
+}
+
+/// Flushes any queued outbound clipboard JSON to the OS clipboard via `Ui.set_clipboard_large` (up to `2 MiB`).
+pub fn ui_flush_pending_clipboard(mut u: XnUiState) needs { marrow.Ui } {
+    if u.pending_clip_out.is_empty() { return }
+    let js: str = std.mem.replace<str>(mut u.pending_clip_out, "")
+    let ok: bool = js.len() <= marrow.CLIPBOARD_LARGE_MAX_BYTES && marrow.Ui.set_clipboard_large(js)
+    if !ok {
+        u.modal_text = "Error copying to clipboard!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+    }
+}
+
+priv fn ui_read_and_validate_paste(mut u: XnUiState, cfg: XNetConfig) -> Option<str> needs { marrow.Ui } {
+    ui_flush_pending_clipboard(mut u)
+    let js: str = match read_clipboard_large() {
+        .Ok(s) => move s,
+        .Err(code) => {
+            u.modal_text = if code == marrow.CLIPBOARD_ERR_TOO_LARGE {
+                "Clipboard too large!"
+            } else {
+                "Error reading from clipboard!"
+            }
+            u.modal_is_error = true
+            u.modal_confirm_rm_ch = -1i32
+            return .None
+        },
+    }
+    if js.is_empty() {
+        u.modal_text = "Error reading from clipboard!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return .None
+    }
+    if js.len() > MAX_PASTE_JSON_BYTES || (cfg.controller_max_paste >= 0i64 && js.len().to_i64() > cfg.controller_max_paste) {
+        u.modal_text = "Clipboard too large!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return .None
+    }
+    let verr: str = validate_clipboard_json_header(js)
+    if !verr.is_empty() {
+        u.modal_text = move verr
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return .None
+    }
+    .Some(move js)
+}
+
+priv fn ui_enqueue_paste_json(mut u: XnUiState, sess: PlayerSession, is_channel: bool, ch: u8, sp: SidedPos, move js: str) {
+    if js.len() <= NET_JSON_CHUNK_BYTES {
+        if is_channel {
+            push_c2s(mut u, sess, .PasteChannel { channel: ch, json: move js })
+        } else {
+            push_c2s(mut u, sess, .PasteConnector { channel: ch, sp: sp, json: move js })
+        }
+        return
+    }
+    let raw: [u8] = js
+    let buf: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { buf.push(raw[i]) }
+    u.next_paste_tx_id = if u.next_paste_tx_id == 0xFFFF_FFFFu32 { 1u32 } else { u.next_paste_tx_id + 1u32 }
+    u.pending_paste_tx = .Some(PasteChunkTx {
+        tx_id: u.next_paste_tx_id,
+        screen_id: sess.screen_id,
+        screen_rev: sess.screen_rev,
+        is_channel: is_channel,
+        channel: ch,
+        sp: sp,
+        data: move buf,
+        offset: 0u64,
+    })
+}
+
+/// Triggers a paste of the current OS clipboard JSON onto the selected connector.
+pub fn ui_trigger_paste_connector(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) needs { marrow.Ui } {
     if u.sel_channel < 0i32 || !u.has_sel_conn {
         u.modal_text = "Nothing selected!"
         u.modal_is_error = true
         u.modal_confirm_rm_ch = -1i32
         return
     }
-    if u.clip_json.is_empty() {
-        u.modal_text = "Error reading from clipboard!"
-        u.modal_is_error = true
-        u.modal_confirm_rm_ch = -1i32
-        return
-    }
-    if cfg.controller_max_paste >= 0i64 && u.clip_json.len().to_i64() > cfg.controller_max_paste {
-        u.modal_text = "Clipboard too large!"
-        u.modal_is_error = true
-        u.modal_confirm_rm_ch = -1i32
-        return
-    }
-    push_c2s(mut u, sess, .PasteConnector {
-        channel: u.sel_channel.to_u8(),
-        sp: u.sel_conn,
-        json: u.clip_json.clone(),
-    })
+    let .Some(js) = ui_read_and_validate_paste(mut u, cfg) else { return }
+    let ch: u8 = u.sel_channel.to_u8()
+    let sp: SidedPos = u.sel_conn
+    ui_enqueue_paste_json(mut u, sess, false, ch, sp, move js)
 }
 
-/// Triggers a paste of the current clipboard JSON into the selected empty channel.
-pub fn ui_trigger_paste_channel(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) {
+/// Triggers a paste of the current OS clipboard JSON into the selected empty channel.
+pub fn ui_trigger_paste_channel(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) needs { marrow.Ui } {
     if u.sel_channel < 0i32 { return }
-    if u.clip_json.is_empty() {
-        u.modal_text = "Error reading from clipboard!"
-        u.modal_is_error = true
-        u.modal_confirm_rm_ch = -1i32
-        return
-    }
-    if cfg.controller_max_paste >= 0i64 && u.clip_json.len().to_i64() > cfg.controller_max_paste {
-        u.modal_text = "Clipboard too large!"
-        u.modal_is_error = true
-        u.modal_confirm_rm_ch = -1i32
-        return
-    }
-    push_c2s(mut u, sess, .PasteChannel {
-        channel: u.sel_channel.to_u8(),
-        json: u.clip_json.clone(),
-    })
+    let .Some(js) = ui_read_and_validate_paste(mut u, cfg) else { return }
+    let ch: u8 = u.sel_channel.to_u8()
+    let zero_sp: SidedPos = SidedPos { pos: pos3(0i32, 0i32, 0i32, 0i32), side: 0u8 }
+    ui_enqueue_paste_json(mut u, sess, true, ch, zero_sp, move js)
 }
 
 priv fn push_c2s(mut u: XnUiState, sess: PlayerSession, move body: C2sBody) {
@@ -1824,12 +1922,7 @@ pub fn render_xnet_gui(
     now_tick: u64,
     mut u: XnUiState,
 ) -> bool needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
-    if !u.pending_clip_out.is_empty() {
-        let js: str = std.mem.replace<str>(mut u.pending_clip_out, "")
-        if js.len() <= 16_384u64 {
-            let _ = marrow.Ui.set_clipboard(js)
-        }
-    }
+    ui_flush_pending_clipboard(mut u)
     let (vw, vh) = marrow.Ui.viewport()
     if !(vw > 16.0f32) || !(vh > 16.0f32) { return false }
 

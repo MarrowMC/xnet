@@ -1225,3 +1225,217 @@ test "MCP1 component round-trips and server-side spoofed C2S sanitization" {
     }
     std.sync.Shared.release_mutex<marrow.SimState>(move sim)
 }
+
+test "os_clipboard_large_chunked_and_malformed_fail_closed" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.0f64 })
+    marrow.sim_set_clipboard_read_allowed(sim, true)
+    provide { marrow.SimHost(sim) } {
+        // 1. Build a real > 16 KiB and > 64 KiB channel JSON (40 item connectors x 18 filter slots).
+        let w: XNetWorld = XNetWorld.new()
+        let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 0i32), FACE_SOUTH)
+        for i in 0i32..40i32 {
+            let _ = place_cable(mut w, pos3(0i32, 1i32 + i, 64i32, 0i32), .Connector, .Blue, 0u32)
+        }
+        rebuild_topology(mut w)
+        let ch0: ChannelInfo = ChannelInfo.new_of(.Item)
+        ch0.name = "BigClip"
+        w.controllers[0u64].channels[0u64] = move ch0
+        let stairs_h: u64 = mc_hash("waxed_weathered_cut_copper_stairs")
+        for i in 0i32..40i32 {
+            let cp: Pos3 = pos3(0i32, 1i32 + i, 64i32, 0i32)
+            let .Some(ki) = w.cable_by_pos.lookup(cp) else { assert false
+                return }
+            let cid: u32 = w.cables[ki.to_u64()].consumer_id
+            let s: ItemConnSettings = ItemConnSettings.defaults()
+            s.mode = .Ins
+            for fi in 0u64..ITEM_FILTER_SIZE {
+                s.filters[fi] = ItemKey { hash: stairs_h, meta_id: 0u32 }
+            }
+            let e: ConnEntry = ConnEntry { consumer_id: cid, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: s } }
+            let _ = upsert_channel_conn(mut w, 0u64, 0u64, e)
+        }
+        // Build a > 16 KiB (and > 32 KiB) valid channel JSON directly via encode_channel_json on a mock world.
+        let mw: MockEnv = MockEnv.new()
+        for i in 0i32..40i32 {
+            mock_add_chest(mut mw, pos3(0i32, 1i32 + i, 64i32, -1i32), 27u64)
+        }
+        let msh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move mw))
+        let big_o: Option<str> = provide { MockXnRead(msh) } { encode_channel_json(w, 0u64, 0u64) }
+        let .Some(big_js) = big_o else { assert false
+            return }
+        assert big_js.len() > 32_768u64
+        assert big_js.len() <= marrow.CLIPBOARD_LARGE_MAX_BYTES
+
+        // 2. Write via ui_flush_pending_clipboard -> Ui.set_clipboard_large, read back via read_clipboard_large.
+        let u: XnUiState = XnUiState.new()
+        u.pending_clip_out = big_js.clone()
+        ui_flush_pending_clipboard(mut u)
+        assert u.pending_clip_out.is_empty() && u.modal_text.is_empty()
+        let .Ok(back) = read_clipboard_large() else { assert false
+            return }
+        assert back.len() == big_js.len() && back == big_js
+
+        // 3. Multi-chunk > 256 KiB OS clipboard roundtrip (300,000 bytes).
+        let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300_000u64)
+        for i in 0u64..300_000u64 { huge.push_byte((65u64 + (i % 26u64)).to_u8()) }
+        let huge_s: str = std.text.from_utf8_slice(huge.view_of()) ?? ""
+        assert marrow.Ui.set_clipboard_large(huge_s)
+        let .Ok(huge_back) = read_clipboard_large() else { assert false
+            return }
+        assert huge_back.len() == 300_000u64
+
+        // 4. Malformed JSON, unsupported type, oversized controllerMaxPaste, and denied read all fail closed.
+        let sess: PlayerSession = PlayerSession {
+            player_id: 1u32, screen_id: SCREEN_CONTROLLER, screen_rev: 1u32,
+            pos: pos3(0i32, 0i32, 64i32, 0i32), locked_slot: NO_SLOT, carried: ItemStack.empty(),
+        }
+        let cfg: XNetConfig = XNetConfig.defaults()
+        u.sel_channel = 1i32
+        assert marrow.Ui.set_clipboard_large("not-json{{{")
+        ui_trigger_paste_channel(mut u, sess, cfg)
+        assert u.modal_is_error && !u.modal_text.is_empty() && u.outbox.is_empty() && u.pending_paste_tx.is_none()
+
+        u.modal_text = ""
+        assert marrow.Ui.set_clipboard_large("{\"type\":\"xnet.bogus\",\"n\":\"x\",\"channel\":{},\"cns\":[]}")
+        ui_trigger_paste_channel(mut u, sess, cfg)
+        assert u.modal_is_error && u.modal_text.contains("Unsupported channel type") && u.outbox.is_empty()
+
+        u.modal_text = ""
+        assert marrow.Ui.set_clipboard_large("{\"type\":\"xnet.item\"} trailing")
+        ui_trigger_paste_channel(mut u, sess, cfg)
+        assert u.modal_is_error && u.outbox.is_empty()
+
+        u.modal_text = ""
+        assert marrow.Ui.set_clipboard_large(big_js)
+        let small_cfg: XNetConfig = XNetConfig.defaults()
+        small_cfg.controller_max_paste = 1024i64
+        ui_trigger_paste_channel(mut u, sess, small_cfg)
+        assert u.modal_is_error && u.modal_text == "Clipboard too large!" && u.pending_paste_tx.is_none()
+
+        u.modal_text = ""
+        marrow.sim_set_clipboard_read_allowed(sim, false)
+        ui_trigger_paste_channel(mut u, sess, cfg)
+        assert u.modal_is_error && u.modal_text == "Error reading from clipboard!" && u.pending_paste_tx.is_none()
+        marrow.sim_set_clipboard_read_allowed(sim, true)
+
+        // 5. > 32 KiB paste queues PasteChunkTx, encodes/decodes cleanly, and reassembles on server + S2cClipRx.
+        u.modal_text = ""
+        ui_trigger_paste_channel(mut u, sess, cfg)
+        assert u.modal_text.is_empty() && u.pending_paste_tx.is_some()
+
+        let raw: [u8] = big_js
+        let rx: S2cClipRx = S2cClipRx.empty()
+        // Out-of-order chunk rejected.
+        assert S2cClipRx.push(mut rx, 7u32, raw.len().to_u32(), 100u32, raw[0u64..16u64]).is_none()
+        let off: u64 = 0u64
+        let assembled: str = ""
+        while off < raw.len() {
+            let rem: u64 = raw.len() - off
+            let step: u64 = if rem < NET_JSON_CHUNK_BYTES { rem } else { NET_JSON_CHUNK_BYTES }
+            let part: Vec<u8> = Vec.with_capacity<u8>(step)
+            for k in 0u64..step { part.push(raw[off + k]) }
+            let enc: Vec<u8> = encode_s2c(.JsonClipChunk { tx_id: 9u32, total_len: raw.len().to_u32(), offset: off.to_u32(), data: move part })
+            let .Some(dec) = decode_s2c(enc.view_of()) else { assert false
+                return }
+            let .JsonClipChunk { tx_id, total_len, offset, data } = dec else { assert false
+                return }
+            if S2cClipRx.push(mut rx, tx_id, total_len, offset, data.view_of()) is .Some(s) {
+                assembled = move s
+            }
+            off += step
+        }
+        assert assembled == big_js
+
+        // Paste the reassembled > 32 KiB channel JSON into channel 1 and verify all 40 connectors + disabled state!
+        let perr: str = provide { MockXnRead(msh) } { paste_channel_json(mut w, 0u64, 1u64, assembled) }
+        assert perr.is_empty()
+        assert w.controllers[0u64].channels[1u64].name == "BigClip"
+        assert !w.controllers[0u64].channels[1u64].enabled
+        assert w.controllers[0u64].channels[1u64].connectors.len() == 40u64
+
+        // Also round-trip C2sBody.PasteChunk wire codec (and reject > MAX_PASTE_JSON_BYTES or non-contiguous).
+        let bx: XnStateBox = new_live_box()
+        let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut bx.inner)
+        let _ = place_controller(mut sl[0u64].world, pos3(0i32, 0i32, 64i32, 0i32), FACE_SOUTH)
+        sl[0u64].sessions.insert(1u32, sess)
+        let zsp: SidedPos = SidedPos { pos: pos3(0i32, 0i32, 0i32, 0i32), side: 0u8 }
+        let off2: u64 = 0u64
+        while off2 < raw.len() {
+            let rem: u64 = raw.len() - off2
+            let step: u64 = if rem < NET_JSON_CHUNK_BYTES { rem } else { NET_JSON_CHUNK_BYTES }
+            let part: Vec<u8> = Vec.with_capacity<u8>(step)
+            for k in 0u64..step { part.push(raw[off2 + k]) }
+            let pkt: C2sPacket = C2sPacket {
+                screen_id: SCREEN_CONTROLLER, screen_rev: 1u32,
+                body: .PasteChunk { tx_id: 3u32, is_channel: true, channel: 2u8, sp: zsp, total_len: raw.len().to_u32(), offset: off2.to_u32(), data: move part },
+            }
+            let enc: Vec<u8> = encode_c2s(pkt)
+            let .Some(dec) = decode_c2s(enc.view_of()) else { assert false
+                return }
+            handle_c2s_packet(mut sl[0u64], 1u32, dec, 10u64)
+            off2 += step
+        }
+        let ct2: ChannelType = sl[0u64].world.controllers[0u64].channels[2u64].ch_type
+        assert ct2 == .Item
+        assert sl[0u64].world.controllers[0u64].channels[2u64].name == "BigClip"
+        assert !sl[0u64].c2s_paste_rx.contains(1u32)
+
+        // Malformed UTF-8 in S2cClipRx fails closed.
+        let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+        assert S2cClipRx.push(mut rx, 11u32, 2u32, 0u32, bad_utf8).is_none()
+        std.sync.Shared.release_mutex<MockEnv>(move msh)
+    }
+    std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+}
+
+test "facade_imitate_shape_slab_stair_fence_and_reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let slab_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let fence_box: [f32; 6] = [0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.0f32, 0.625f32]
+    marrow.sim_register_block_state(sim, 501u32, "minecraft:oak_slab[type=bottom,waterlogged=false]", true, 0u32, 2.0f32, slab_box)
+    marrow.sim_register_block_state(sim, 502u32, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]", true, 0u32, 2.0f32, full_box)
+    marrow.sim_register_block_state(sim, 503u32, "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]", true, 0u32, 2.0f32, fence_box)
+    let want_fl: u32 = marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE
+    provide { marrow.SimHost(sim) } {
+        let bx: XnStateBox = new_live_box()
+        let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut bx.inner)
+        let p_slab: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+        let p_stair: Pos3 = pos3(0i32, 2i32, 64i32, 0i32)
+        let p_fence: Pos3 = pos3(0i32, 3i32, 64i32, 0i32)
+        let _ = place_cable(mut sl[0u64].world, p_slab, .Cable, .Blue, 0u32)
+        let _ = place_cable(mut sl[0u64].world, p_stair, .Cable, .Blue, 0u32)
+        let _ = place_cable(mut sl[0u64].world, p_fence, .Connector, .Blue, 0u32)
+        sl[0u64].world.cables[0u64].mimic_state = "minecraft:oak_slab[type=bottom,waterlogged=false]"
+        sl[0u64].world.cables[1u64].mimic_state = "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+        sl[0u64].world.cables[2u64].mimic_state = "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]"
+
+        // Apply via broadcast_mimic, then clear slab, then resync after simulated reload.
+        broadcast_mimic(mut sl[0u64], p_slab, "minecraft:oak_slab[type=bottom,waterlogged=false]")
+        broadcast_mimic(mut sl[0u64], p_stair, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]")
+        broadcast_mimic(mut sl[0u64], p_fence, "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")
+        broadcast_mimic(mut sl[0u64], p_slab, "")
+        resync_all_imitates(sl[0u64].world)
+    }
+    let (ok_all, last_slab_sid): (bool, u32) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32)>(sim, |mut st: marrow.SimState| -> (bool, u32) {
+        let ims: [marrow.SimBlockImitate] = st.fluid_block.imitates.view_of()
+        let saw_slab: bool = false
+        let saw_stair: bool = false
+        let saw_fence: bool = false
+        let saw_clear: bool = false
+        let last_s: u32 = 0u32
+        for i in 0u64..ims.len() {
+            let e: marrow.SimBlockImitate = ims[i]
+            if e.x == 1i32 && e.state_id == 501u32 && e.flags == want_fl { saw_slab = true }
+            if e.x == 2i32 && e.state_id == 502u32 && e.flags == want_fl { saw_stair = true }
+            if e.x == 3i32 && e.state_id == 503u32 && e.flags == want_fl { saw_fence = true }
+            if e.x == 1i32 && e.state_id == 0u32 && e.flags == 0u32 { saw_clear = true }
+            if e.x == 1i32 { last_s = e.state_id }
+        }
+        (saw_slab && saw_stair && saw_fence && saw_clear, last_s)
+    })
+    assert ok_all
+    assert last_slab_sid == 501u32
+    std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+}

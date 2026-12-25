@@ -5,7 +5,7 @@ namespace xnet
 // greedy best-match assignment, and a bounded fail-closed JSON parser (zero traps).
 
 priv const JSON_MAX_DEPTH: u32 = 16u32
-priv const JSON_MAX_ITEMS: u64 = 512u64
+priv const JSON_MAX_ITEMS: u64 = 2048u64
 
 priv fn json_push_str(mut b: std.bytes.Bytes, s: str) {
     b.push_byte('"')
@@ -246,10 +246,26 @@ pub fn encode_channel_json(w: XNetWorld, ci: u64, ch: u64) -> Option<str> needs 
         b.push_byte('}')
     }
     b.push_str("]}")
+    if b.len() > MAX_PASTE_JSON_BYTES { return .None }
     match try { b.to_str()? } {
         .Ok(s) => .Some(move s),
         .Err(_) => .None,
     }
+}
+
+/// Strictly pre-validates a clipboard JSON string (syntax, no trailing garbage, supported `type`).
+/// Returns `""` when valid or a user-facing error message matching upstream `GuiController`.
+pub fn validate_clipboard_json_header(json: str) -> str {
+    let src: [u8] = json
+    if src.len() == 0u64 || src.len() > MAX_PASTE_JSON_BYTES { return "Error pasting clipboard data!" }
+    let start: u64 = j_skip_ws(src, 0u64)
+    if start >= src.len() || src[start] != '{' { return "Error pasting clipboard data!" }
+    let .Some(end_p) = j_skip_val(src, start, 0u32) else { return "Error pasting clipboard data!" }
+    if j_skip_ws(src, end_p) != src.len() { return "Error pasting clipboard data!" }
+    let .Some(type_s) = j_get_str(src, start, end_p, "type") else { return "Error pasting clipboard data!" }
+    let .Some(ct) = ChannelType.from_id(type_s) else { return "Unsupported channel type: ${type_s}!" }
+    if ct == .None { return "Unsupported channel type: ${type_s}!" }
+    ""
 }
 
 // ---------------------------------------------------------------------------

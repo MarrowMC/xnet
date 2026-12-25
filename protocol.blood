@@ -14,6 +14,124 @@ pub const NET_BUF_BYTES: u64 = 57_344u64
 /// Maximum C2S packets accepted per player per server tick.
 pub const RATE_MAX_PER_TICK: u32 = 64u32
 
+/// Maximum inline JSON payload per single `PasteConnector` / `PasteChannel` / `JsonToClipboard` packet (`32 KiB`).
+pub const NET_JSON_CHUNK_BYTES: u64 = 32_768u64
+/// Maximum chunked JSON packets drained per tick (2 * 32 KiB = 64 KiB, half of the 128 KiB `PacketArena` ring).
+pub const NET_JSON_CHUNKS_PER_TICK: u32 = 2u32
+
+/// Client-side streaming sender for `> 32 KiB` (up to `2 MiB`) clipboard paste JSON.
+pub struct PasteChunkTx {
+    /// Monotonic transfer identifier.
+    pub tx_id: u32
+    /// Screen ID when paste began.
+    pub screen_id: u16
+    /// Screen revision when paste began.
+    pub screen_rev: u32
+    /// True for whole-channel paste, false for single-connector paste.
+    pub is_channel: bool
+    /// Target channel index (`0..=7`).
+    pub channel: u8
+    /// Target connector `SidedPos` (ignored when `is_channel` is true).
+    pub sp: SidedPos
+    /// Full UTF-8 JSON bytes being streamed.
+    pub data: Vec<u8>
+    /// Next unsent byte offset.
+    pub offset: u64
+}
+
+/// Server-side per-player reassembler for chunked `PasteChunk` uploads (strictly contiguous & bounded).
+pub struct PasteChunkRx {
+    /// Active transfer ID (`0` = idle).
+    pub tx_id: u32
+    /// Screen revision bound to this transfer.
+    pub screen_rev: u32
+    /// True for whole-channel paste, false for single-connector paste.
+    pub is_channel: bool
+    /// Target channel index (`0..=7`).
+    pub channel: u8
+    /// Target connector `SidedPos`.
+    pub sp: SidedPos
+    /// Expected total byte length (`1..=MAX_PASTE_JSON_BYTES`).
+    pub total_len: u32
+    /// Accumulated contiguous bytes.
+    pub buf: Vec<u8>
+}
+
+/// Server-side streaming sender for `> 32 KiB` (up to `2 MiB`) `JsonClipChunk` S2C downloads.
+pub struct S2cClipTx {
+    /// Destination player entity ID.
+    pub player_id: u32
+    /// Monotonic transfer identifier.
+    pub tx_id: u32
+    /// Full UTF-8 JSON bytes being streamed.
+    pub data: Vec<u8>
+    /// Next unsent byte offset.
+    pub offset: u64
+}
+
+/// Client-side reassembler for chunked `JsonClipChunk` S2C downloads.
+pub struct S2cClipRx {
+    /// Active transfer ID (`0` = idle).
+    pub tx_id: u32
+    /// Expected total byte length (`1..=MAX_PASTE_JSON_BYTES`).
+    pub total_len: u32
+    /// Accumulated contiguous bytes.
+    pub buf: Vec<u8>
+}
+
+/// Creates an idle `S2cClipRx`.
+pub fn S2cClipRx.empty() -> S2cClipRx {
+    S2cClipRx { tx_id: 0u32, total_len: 0u32, buf: Vec.new<u8>() }
+}
+
+/// Feeds one `JsonClipChunk` into `rx`. Returns `.Some(json)` once complete and valid UTF-8.
+/// Resets fail-closed on invalid bounds, non-contiguous offsets, or malformed UTF-8.
+pub fn S2cClipRx.push(mut rx: S2cClipRx, tx_id: u32, total_len: u32, offset: u32, data: [u8]) -> Option<str> {
+    if tx_id == 0u32 || total_len == 0u32 || total_len.to_u64() > MAX_PASTE_JSON_BYTES {
+        rx.tx_id = 0u32
+        rx.buf.clear()
+        return .None
+    }
+    if data.len() == 0u64 || data.len() > NET_JSON_CHUNK_BYTES || offset.to_u64() + data.len() > total_len.to_u64() {
+        rx.tx_id = 0u32
+        rx.buf.clear()
+        return .None
+    }
+    if offset == 0u32 {
+        rx.tx_id = tx_id
+        rx.total_len = total_len
+        rx.buf = Vec.with_capacity<u8>(total_len.to_u64())
+    } else if rx.tx_id != tx_id || rx.total_len != total_len || rx.buf.len() != offset.to_u64() {
+        rx.tx_id = 0u32
+        rx.buf.clear()
+        return .None
+    }
+    for i in 0u64..data.len() { rx.buf.push(data[i]) }
+    if rx.buf.len() == total_len.to_u64() {
+        rx.tx_id = 0u32
+        let done: Vec<u8> = std.mem.replace<Vec<u8>>(mut rx.buf, Vec.new<u8>())
+        if !std.bytes.is_valid_utf8(done.view_of()) { return .None }
+        return .Some(std.text.from_utf8_slice(done.view_of()) ?? "")
+    }
+    .None
+}
+
+priv fn wr_chunk_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    let n: u64 = if data.len() > NET_JSON_CHUNK_BYTES { NET_JSON_CHUNK_BYTES } else { data.len() }
+    b.push_u16_le(n.to_u16())
+    b.push_bytes(data[0u64..n])
+}
+
+priv fn rd_chunk_bytes(src: [u8], mut c: BinCursor) -> Option<Vec<u8>> {
+    let .Some(ln_u16) = rd_u16(src, mut c) else { return .None }
+    let ln: u64 = ln_u16.to_u64()
+    if ln == 0u64 || ln > NET_JSON_CHUNK_BYTES || src.len() - c.pos < ln { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(ln)
+    for i in 0u64..ln { out.push(src[c.pos + i]) }
+    c.pos += ln
+    .Some(move out)
+}
+
 /// Per-player per-tick token bucket.
 @derive(Copy, Eq)
 pub struct RateBucket {
@@ -119,6 +237,8 @@ pub enum C2sBody {
     HighlightBlock { pos: Pos3 }
     /// Apply updated `XNetConfig` (server checks singleplayer/op or local config).
     SaveConfig { cfg_vals: [i64; 20], show_non_facaded: bool, unsided_csv: str }
+    /// One contiguous chunk of a `> 32 KiB` (up to `2 MiB`) connector or channel paste JSON (matching upstream `sendSplit`).
+    PasteChunk { tx_id: u32, is_channel: bool, channel: u8, sp: SidedPos, total_len: u32, offset: u32, data: Vec<u8> }
 }
 
 /// Framed C2S packet bound to `(screen_id, screen_rev)`.
@@ -210,12 +330,12 @@ pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
             b.push_byte(channel)
             wr_pos3(mut b, sp.pos)
             b.push_byte(sp.side)
-            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+            wr_str(mut b, json, NET_JSON_CHUNK_BYTES)
         },
         .PasteChannel { channel, json } => {
             b.push_byte(14u8)
             b.push_byte(channel)
-            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+            wr_str(mut b, json, NET_JSON_CHUNK_BYTES)
         },
         .RouterSetPublish { ctrl_pos, channel, name } => {
             b.push_byte(15u8)
@@ -263,6 +383,17 @@ pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
             for i in 0u64..20u64 { wr_i64(mut b, cfg_vals[i]) }
             b.push_byte(if show_non_facaded { 1u8 } else { 0u8 })
             wr_str(mut b, unsided_csv, 2048u64)
+        },
+        .PasteChunk { tx_id, is_channel, channel, sp, total_len, offset, data } => {
+            b.push_byte(24u8)
+            b.push_u32_le(tx_id)
+            b.push_byte(if is_channel { 1u8 } else { 0u8 })
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+            b.push_u32_le(total_len)
+            b.push_u32_le(offset)
+            wr_chunk_bytes(mut b, data.view_of())
         },
     }
     std.bytes.Bytes.into_vec(move b)
@@ -356,12 +487,12 @@ pub fn decode_c2s(src: [u8]) -> Option<C2sPacket> {
     } else if op == 13u8 {
         let .Some(ch) = rd_u8(src, mut c) else { return .None }
         let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
-        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        let .Some(js) = rd_str(src, mut c, NET_JSON_CHUNK_BYTES) else { return .None }
         if ch >= 8u8 { return .None }
         .PasteConnector { channel: ch, sp: sp, json: move js }
     } else if op == 14u8 {
         let .Some(ch) = rd_u8(src, mut c) else { return .None }
-        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        let .Some(js) = rd_str(src, mut c, NET_JSON_CHUNK_BYTES) else { return .None }
         if ch >= 8u8 { return .None }
         .PasteChannel { channel: ch, json: move js }
     } else if op == 15u8 {
@@ -411,6 +542,17 @@ pub fn decode_c2s(src: [u8]) -> Option<C2sPacket> {
         let .Some(snf) = rd_bool(src, mut c) else { return .None }
         let .Some(csv) = rd_str(src, mut c, 2048u64) else { return .None }
         .SaveConfig { cfg_vals: vals, show_non_facaded: snf, unsided_csv: move csv }
+    } else if op == 24u8 {
+        let .Some(tx_id) = rd_u32(src, mut c) else { return .None }
+        let .Some(is_ch) = rd_bool(src, mut c) else { return .None }
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        let .Some(tlen) = rd_u32(src, mut c) else { return .None }
+        let .Some(off) = rd_u32(src, mut c) else { return .None }
+        let .Some(data) = rd_chunk_bytes(src, mut c) else { return .None }
+        if tx_id == 0u32 || ch >= 8u8 || tlen == 0u32 || tlen.to_u64() > MAX_PASTE_JSON_BYTES { return .None }
+        if off.to_u64() + data.len() > tlen.to_u64() { return .None }
+        .PasteChunk { tx_id: tx_id, is_channel: is_ch, channel: ch, sp: sp, total_len: tlen, offset: off, data: move data }
     } else {
         return .None
     }
@@ -476,6 +618,8 @@ pub enum S2cPacket {
     Highlight { pos: Pos3 }
     /// Open the local `GuiConfig` screen (from `/xnet config`).
     OpenConfig
+    /// One contiguous chunk of a `> 32 KiB` (up to `2 MiB`) clipboard JSON payload.
+    JsonClipChunk { tx_id: u32, total_len: u32, offset: u32, data: Vec<u8> }
 }
 
 /// Encodes an `S2cPacket`.
@@ -492,7 +636,7 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
         .MimicClearAll => { b.push_byte(2u8) },
         .JsonToClipboard { json } => {
             b.push_byte(3u8)
-            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+            wr_str(mut b, json, NET_JSON_CHUNK_BYTES)
         },
         .ControllerMsg { text, is_error } => {
             b.push_byte(4u8)
@@ -504,6 +648,13 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             wr_pos3(mut b, pos)
         },
         .OpenConfig => { b.push_byte(6u8) },
+        .JsonClipChunk { tx_id, total_len, offset, data } => {
+            b.push_byte(7u8)
+            b.push_u32_le(tx_id)
+            b.push_u32_le(total_len)
+            b.push_u32_le(offset)
+            wr_chunk_bytes(mut b, data.view_of())
+        },
     }
     std.bytes.Bytes.into_vec(move b)
 }
@@ -524,7 +675,7 @@ pub fn decode_s2c(src: [u8]) -> Option<S2cPacket> {
     } else if op == 2u8 {
         .MimicClearAll
     } else if op == 3u8 {
-        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        let .Some(js) = rd_str(src, mut c, NET_JSON_CHUNK_BYTES) else { return .None }
         .JsonToClipboard { json: move js }
     } else if op == 4u8 {
         let .Some(ie) = rd_bool(src, mut c) else { return .None }
@@ -535,6 +686,14 @@ pub fn decode_s2c(src: [u8]) -> Option<S2cPacket> {
         .Highlight { pos: p }
     } else if op == 6u8 {
         .OpenConfig
+    } else if op == 7u8 {
+        let .Some(tx_id) = rd_u32(src, mut c) else { return .None }
+        let .Some(tlen) = rd_u32(src, mut c) else { return .None }
+        let .Some(off) = rd_u32(src, mut c) else { return .None }
+        let .Some(data) = rd_chunk_bytes(src, mut c) else { return .None }
+        if tx_id == 0u32 || tlen == 0u32 || tlen.to_u64() > MAX_PASTE_JSON_BYTES { return .None }
+        if off.to_u64() + data.len() > tlen.to_u64() { return .None }
+        .JsonClipChunk { tx_id: tx_id, total_len: tlen, offset: off, data: move data }
     } else {
         return .None
     }

@@ -5,7 +5,7 @@ Mod {
     name: "XNet (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Advanced 8-channel item, fluid, energy, and logic networking with colored cables, connectors, facades, routers, and wireless antennas. Unofficial Marrow port of McJtyMods/XNet (26.3-10.0.4)."
@@ -26,8 +26,9 @@ Mod {
         Link { key: "upstream", url: "https://github.com/McJtyMods/XNet" },
     ]
     has_config_screen: true
+    include_c_tags: true
     namespaces: ["xnet"]
-    caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
+    caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net, .Save]
     hooks: [
         .Init,
         .Shutdown,
