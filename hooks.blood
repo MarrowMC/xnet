@@ -2442,12 +2442,34 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
         return true
     }
 
+    let want_id: str = "xnet:${BlockKind.path(bk)}"
     let raw_sn: str = read_state_name_live(pos)
-    let facing: u8 = face_from_name(parse_block_state_prop(raw_sn, "facing")) ?? (
-        if ev.face < 6u8 {
-            if !is_player_place { ev.face } else { face_opposite(ev.face) }
-        } else { FACE_NORTH }
-    )
+    let live_facing: Option<u8> = if parse_block_state_id(raw_sn) == want_id {
+        face_from_name(parse_block_state_prop(raw_sn, "facing"))
+    } else {
+        .None
+    }
+    let is_machine: bool = bk == .Controller || bk == .Router || bk == .WirelessRouter
+    let by_player: bool = is_player_place || ev.player_id != 0u32
+    let sneaking: bool = (ev.flags & 1u32) != 0u32
+    let state_meta: u32 = (ev.flags >> 8u32) & 0xFFFu32
+    let meta_face: u8 = (state_meta & 7u32).to_u8()
+    let facing: u8 = if is_machine && by_player {
+        // Match upstream McJtyLib OrientationTools.getFacingFromEntity; never invert ev.face
+        // because MarrowBlock.setPlacedBy stores the clicked support face (UP on a floor).
+        if ev.player_id != 0u32 {
+            if marrow.WorldRead.player_pose(ev.player_id) is .Some((ppos, yaw, _pitch)) {
+                facing_from_entity(pos, ppos.x, ppos.y, ppos.z, yaw, sneaking)
+            } else {
+                live_facing ?? (if state_meta != 0u32 && meta_face < 6u8 { meta_face } else { FACE_NORTH })
+            }
+        } else {
+            live_facing ?? (if state_meta != 0u32 && meta_face < 6u8 { meta_face } else { FACE_NORTH })
+        }
+    } else {
+        // Non-player placements (/setblock, /fill, set_block) pass resolveStateFacing in ev.face.
+        live_facing ?? (if !by_player && ev.face < 6u8 { ev.face } else { FACE_NORTH })
+    }
     let owner: Uuid128 = if is_player_place { player_uuid_of(ev.player_id) } else { Uuid128.zero() }
     let patch_o: Option<component.ComponentPatch> = if ev.meta_id != 0u32 {
         lookup_patch_live(sl[0u64].world.components, ev.meta_id)
@@ -2551,6 +2573,13 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             }
         },
         _ => {},
+    }
+
+    if is_machine && by_player && live_facing != .Some(facing) {
+        let msn: str = machine_block_state_name(BlockKind.path(bk), facing, false)
+        if marrow.WorldRead.block_state_id(msn) is .Some(msid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, msid)
+        }
     }
 
     rebuild_topology(mut sl[0u64].world)

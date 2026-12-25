@@ -200,6 +200,36 @@ pub fn face_opposite(f: u8) -> u8 {
     }
 }
 
+/// Computes 6-way machine placement facing for a player placing at `pos`, matching upstream
+/// `McJtyLib` `OrientationTools.getFacingFromEntity` (only picks `UP`/`DOWN` when within 2 blocks
+/// horizontally and the player's eyes are strictly >2 blocks above or below `pos.y`; otherwise
+/// returns the opposite of the player's horizontal yaw direction).
+@budget(max_heap_allocs: 0)
+pub fn facing_from_entity(pos: Pos3, entity_x: f64, entity_y: f64, entity_z: f64, yaw_deg: f32, sneaking: bool) -> u8 {
+    let dx: f64 = entity_x - pos.x.to_f64()
+    let dz: f64 = entity_z - pos.z.to_f64()
+    let adx: f64 = if dx < 0.0f64 { -dx } else { dx }
+    let adz: f64 = if dz < 0.0f64 { -dz } else { dz }
+    if adx < 2.0f64 && adz < 2.0f64 {
+        let eye_h: f64 = if sneaking { 1.27f64 } else { 1.62f64 }
+        let eye_y: f64 = entity_y + eye_h
+        let by: f64 = pos.y.to_f64()
+        if eye_y - by > 2.0f64 { return FACE_UP }
+        if by - eye_y > 0.0f64 { return FACE_DOWN }
+    }
+    if !(yaw_deg == yaw_deg) || yaw_deg > 1.0e9f32 || yaw_deg < -1.0e9f32 {
+        return FACE_NORTH
+    }
+    // Vanilla Direction.fromYRot(yaw): 0=south, 1=west, 2=north, 3=east; return its opposite.
+    let q: i64 = std.f64.floor(yaw_deg.to_f64() / 90.0f64 + 0.5f64).to_i64() & 3i64
+    match q {
+        0i64 => FACE_NORTH,
+        1i64 => FACE_EAST,
+        2i64 => FACE_SOUTH,
+        _ => FACE_WEST,
+    }
+}
+
 /// Returns the lowercase Minecraft name of a 6-way face.
 @budget(max_heap_allocs: 0)
 pub fn face_name(f: u8) -> str {

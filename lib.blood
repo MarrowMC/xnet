@@ -7,7 +7,7 @@ namespace xnet
 // Not made by, endorsed by, or affiliated with McJty, McJtyMods, or Mojang Studios.
 
 /// Mod version string matching `marrow.blood`.
-pub const MOD_VERSION: str = "0.0.2"
+pub const MOD_VERSION: str = "0.0.3"
 
 /// Pinned upstream XNet version.
 pub const UPSTREAM_VERSION: str = "26.3-10.0.4"

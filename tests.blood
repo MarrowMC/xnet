@@ -1564,3 +1564,57 @@ test "conservation_faults_break_cancel_meta_invalid_and_max_stack" {
     }
     std.sync.Shared.release_mutex<marrow.SimState>(move sim)
 }
+
+test "block_min_tool_tiers_and_machine_placement_facing" {
+    let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut pack)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move pack)
+
+    // BlockDef.min_tool_tier: 2 = stone (needs_stone_tool), 3 = iron (needs_iron_tool).
+    let iron_blocks: [str; 8] = [
+        "controller", "router", "wireless_router",
+        "antenna_base", "antenna", "antenna_dish",
+        "facade", "machine_frame",
+    ]
+    for i in 0u64..iron_blocks.len() {
+        let .Some(bd) = content.find_block(raw.view_of(), xn_hash(iron_blocks[i])) else {
+            assert false
+            return
+        }
+        assert bd.min_tool_tier == 3u8
+        assert bd.tool_kind_mask == content.TOOL_PICKAXE
+    }
+
+    let stone_blocks: [str; 17] = [
+        "redstone_proxy", "redstone_proxy_upd",
+        "netcable_blue", "netcable_red", "netcable_yellow", "netcable_green", "netcable_routing",
+        "connector_blue", "connector_red", "connector_yellow", "connector_green", "connector_routing",
+        "advanced_connector_blue", "advanced_connector_red", "advanced_connector_yellow", "advanced_connector_green", "advanced_connector_routing",
+    ]
+    for i in 0u64..stone_blocks.len() {
+        let .Some(bd) = content.find_block(raw.view_of(), xn_hash(stone_blocks[i])) else {
+            assert false
+            return
+        }
+        assert bd.min_tool_tier == 2u8
+        assert bd.tool_kind_mask == content.TOOL_PICKAXE
+    }
+    assert (iron_blocks.len() + stone_blocks.len()).to_u32() == BLOCK_COUNT
+
+    // Upstream McJtyLib OrientationTools.getFacingFromEntity parity:
+    // Same-floor placement (even close and looking steeply down) always faces the player horizontally.
+    let p: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    assert facing_from_entity(p, 0.5f64, 64.0f64, 2.5f64, -180.0f32, false) == FACE_SOUTH
+    assert facing_from_entity(p, 0.5f64, 64.0f64, 1.5f64, 180.0f32, false) == FACE_SOUTH
+    assert facing_from_entity(p, 0.5f64, 64.0f64, 1.5f64, -140.0f32, false) == FACE_SOUTH
+    assert facing_from_entity(p, 0.5f64, 64.0f64, -2.5f64, 0.0f32, false) == FACE_NORTH
+    assert facing_from_entity(p, 2.5f64, 64.0f64, 0.5f64, 90.0f32, false) == FACE_EAST
+    assert facing_from_entity(p, -2.5f64, 64.0f64, 0.5f64, -90.0f32, false) == FACE_WEST
+    assert facing_from_entity(p, -2.5f64, 64.0f64, 0.5f64, 270.0f32, true) == FACE_WEST
+    // Strictly above (eye_y - y > 2.0) and within 2 blocks horizontally -> UP; overhead (y > eye_y) -> DOWN.
+    assert facing_from_entity(p, 0.5f64, 65.0f64, 0.5f64, -180.0f32, false) == FACE_UP
+    assert facing_from_entity(p, 0.5f64, 65.0f64, 0.5f64, -180.0f32, true) == FACE_UP
+    assert facing_from_entity(pos3(0i32, 0i32, 66i32, 0i32), 0.5f64, 64.0f64, 0.5f64, -180.0f32, false) == FACE_DOWN
+    // Farther than 2 blocks horizontally stays horizontal even when elevated.
+    assert facing_from_entity(p, 0.5f64, 66.0f64, 2.5f64, -180.0f32, false) == FACE_SOUTH
+}

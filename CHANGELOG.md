@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-26 v0.0.3
+
+### Highlights
+
+- Fixes duplicate `needs_stone_tool` synthesis on iron-tier XNet blocks (so The One Probe shows `Pickaxe (level Iron)` instead of `Pickaxe (level Stone Iron)`).
+- Fixes Controller, Router, and Wireless Router placement facing when placed while looking down (such as pitch `39` on the same floor level) to match upstream `McJtyLib` `OrientationTools.getFacingFromEntity`.
+
+### Blocks and Placement
+
+#### Bug fixes
+
+- **Block harvest tool tiers (`defs.blood`):** Updated `BlockDef.min_tool_tier` to match Marrow's `0` hand / `1` wood / `2` stone / `3` iron / `4` diamond scale and XNet's `needs_*_tool.json` tags. All 8 iron-tier blocks (`controller`, `router`, `wireless_router`, `antenna_base`, `antenna`, `antenna_dish`, `facade`, `machine_frame`) now use `3` (was `2`), and all 17 stone-tier blocks (`redstone_proxy`, `redstone_proxy_upd`, and all 15 cables/connectors/advanced connectors) now use `2` (was `1`).
+- **Machine placement facing (`ids.blood`, `hooks.blood`):** Added `facing_from_entity` matching upstream `McJtyLib` `26.3_neo` `OrientationTools.getFacingFromEntity` (6-way `facing`, choosing `up` or `down` only when within 2 blocks horizontally and strictly above/below the block by eye height, otherwise the opposite of the player's horizontal yaw). Removed the `face_opposite(ev.face)` fallback on player placement that could overwrite a newly placed Controller, Router, or Wireless Router to `facing=down` (front buried in the floor) when the chunk mirror lagged `setPlacedBy`, and synced the resolved `facing` immediately on placement.
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
