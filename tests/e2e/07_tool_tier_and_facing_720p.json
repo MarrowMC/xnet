@@ -1,0 +1,1182 @@
+{
+  "version": 1,
+  "id": "07_tool_tier_and_facing_720p",
+  "title": "XNet + The One Probe: Harvest Tool Tiers & Machine Placement Facing (1280x720)",
+  "description": "Verifies all 8 iron-tier XNet blocks belong only to #minecraft:needs_iron_tool (not #minecraft:needs_stone_tool, so The One Probe reads Pickaxe (level Iron)), stone-tier blocks belong only to #minecraft:needs_stone_tool, and player-placed Controller, Router, and Wireless Router match upstream McJtyLib OrientationTools.getFacingFromEntity at pitch 39, steep same-floor pitch 51, east-looking yaw -90, and elevated pitch 69.",
+  "mods": [
+    "xnet",
+    "theoneprobe"
+  ],
+  "mc_versions": [
+    "26.4.1"
+  ],
+  "strict_input": true,
+  "strict_logs": true,
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "loader_get_json: Failed to open JSON file",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
+    "Command failed (result=0): /gamerule ",
+    "Command failed (result=0): /time set ",
+    "Command failed (result=0): /difficulty ",
+    "Command failed (result=0): /clear ",
+    "Command failed (result=0): /kill ",
+    "Command failed (result=0): /gamemode ",
+    "Command failed (result=0): /execute ",
+    "Command failed (result=0): /item ",
+    "Command failed (result=0): /xnet ",
+    "Command failed (result=0): fill ",
+    "Command failed (result=0): setblock ",
+    "HOOK_REENTRY_SKIPPED",
+    "Couldn't connect to realms",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401",
+    "Command failed (result=0):",
+    "Command failed (result=0): /time set 6000",
+    "Command failed (result=0): /clear @p",
+    "Command failed (result=0): /kill @e",
+    "Command failed (result=0): /setblock ",
+    "Command failed (result=0): /data "
+  ],
+  "seed": "0x6D6172726F77",
+  "seed_u64": 120265299357559,
+  "viewport": [
+    1280,
+    720
+  ],
+  "gui_scale": 2,
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
+  "options": {
+    "tutorialStep": "none",
+    "narrator": 0,
+    "soundCategory_master": 0,
+    "soundCategory_music": 0,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
+    "renderClouds": "false",
+    "graphicsMode": 1,
+    "bobView": false,
+    "fov": 70,
+    "gamma": 0.5,
+    "pauseOnLostFocus": false
+  },
+  "world": {
+    "name": "xnet_e2e_07",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": 6000,
+    "weather": "clear"
+  },
+  "preamble": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule send_command_feedback false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule command_block_output false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule show_advancement_messages false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_time false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_weather false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_mobs false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/time set 6000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=!minecraft:player]"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -20,
+          63,
+          -20
+        ],
+        "max": [
+          22,
+          63,
+          20
+        ],
+        "id": "minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -20,
+          64,
+          -20
+        ],
+        "max": [
+          22,
+          76,
+          20
+        ],
+        "id": "minecraft:air"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 25000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/clear @p"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p run top need 0"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with xnet:controller 8"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with xnet:router 2"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with xnet:wireless_router 2"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -8 62 0 minecraft:smooth_stone"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -8 63 0 minecraft:air"
+      },
+      "phase": "setup"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          2.5
+        ],
+        "yaw": -180,
+        "pitch": 39.01,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        0
+      ],
+      "block": "xnet:controller",
+      "props": {
+        "facing": "south",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 1
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          2.5,
+          64,
+          2.5
+        ],
+        "yaw": -180,
+        "pitch": 39.01,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        2,
+        64,
+        0
+      ],
+      "block": "xnet:router",
+      "props": {
+        "facing": "south",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 2
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          4.5,
+          64,
+          2.5
+        ],
+        "yaw": -180,
+        "pitch": 39.01,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 12
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        4,
+        64,
+        0
+      ],
+      "block": "xnet:wireless_router",
+      "props": {
+        "facing": "south"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -1.5,
+          64,
+          1.8
+        ],
+        "yaw": -180,
+        "pitch": 51.25,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -2,
+        64,
+        0
+      ],
+      "block": "xnet:controller",
+      "props": {
+        "facing": "south",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -5.5,
+          64,
+          0.5
+        ],
+        "yaw": -90,
+        "pitch": 39.01,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -4,
+        64,
+        0
+      ],
+      "block": "xnet:controller",
+      "props": {
+        "facing": "west",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64,
+          1.5
+        ],
+        "yaw": -180,
+        "pitch": 69.11,
+        "dim": 0
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "facing"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -8,
+        63,
+        0
+      ],
+      "block": "xnet:controller",
+      "props": {
+        "facing": "up",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 6 64 0 xnet:controller[error=false,facing=east]"
+      },
+      "phase": "facing"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        6,
+        64,
+        0
+      ],
+      "block": "xnet:controller",
+      "props": {
+        "facing": "east",
+        "error": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 -8 xnet:antenna_base"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 1 64 -8 xnet:antenna"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 -8 xnet:antenna_dish"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 3 64 -8 xnet:facade"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 4 64 -8 xnet:machine_frame"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 -10 xnet:redstone_proxy"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 1 64 -10 xnet:redstone_proxy_upd"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 2 64 -10 xnet:netcable_blue"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 3 64 -10 xnet:connector_red"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 4 64 -10 xnet:advanced_connector_green"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 0 64 0 #minecraft:needs_iron_tool unless block 0 64 0 #minecraft:needs_stone_tool run setblock -12 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 2 64 0 #minecraft:needs_iron_tool unless block 2 64 0 #minecraft:needs_stone_tool run setblock -11 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 4 64 0 #minecraft:needs_iron_tool unless block 4 64 0 #minecraft:needs_stone_tool run setblock -10 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 0 64 -8 #minecraft:needs_iron_tool unless block 0 64 -8 #minecraft:needs_stone_tool run setblock -9 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 1 64 -8 #minecraft:needs_iron_tool unless block 1 64 -8 #minecraft:needs_stone_tool run setblock -8 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 2 64 -8 #minecraft:needs_iron_tool unless block 2 64 -8 #minecraft:needs_stone_tool run setblock -7 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 3 64 -8 #minecraft:needs_iron_tool unless block 3 64 -8 #minecraft:needs_stone_tool run setblock -6 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 4 64 -8 #minecraft:needs_iron_tool unless block 4 64 -8 #minecraft:needs_stone_tool run setblock -5 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 0 64 -10 #minecraft:needs_stone_tool unless block 0 64 -10 #minecraft:needs_iron_tool run setblock -4 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 1 64 -10 #minecraft:needs_stone_tool unless block 1 64 -10 #minecraft:needs_iron_tool run setblock -3 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 2 64 -10 #minecraft:needs_stone_tool unless block 2 64 -10 #minecraft:needs_iron_tool run setblock -2 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 3 64 -10 #minecraft:needs_stone_tool unless block 3 64 -10 #minecraft:needs_iron_tool run setblock -1 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 4 64 -10 #minecraft:needs_stone_tool unless block 4 64 -10 #minecraft:needs_iron_tool run setblock 0 64 10 minecraft:emerald_block"
+      },
+      "phase": "tags"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -12,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -11,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -10,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -9,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -8,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -7,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -6,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -5,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -4,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -3,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -2,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -1,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        10
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 0 64 -10 4 64 -8 minecraft:air"
+      },
+      "phase": "shot"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "shot"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          3.2
+        ],
+        "yaw": -180,
+        "pitch": 22.53,
+        "dim": 0
+      },
+      "phase": "shot"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 5
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "01_controller_top_and_facing_720p.png",
+      "phase": "shot"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "01_controller_top_and_facing_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          2.5,
+          64,
+          4.2
+        ],
+        "yaw": -180,
+        "pitch": 16.84,
+        "dim": 0
+      },
+      "phase": "shot"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 5
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "02_machines_row_facing_720p.png",
+      "phase": "shot"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "02_machines_row_facing_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    }
+  ],
+  "assertions": [
+    {
+      "type": "state_eq",
+      "field": "mc_version",
+      "value": "26.4.1"
+    },
+    {
+      "type": "state_eq",
+      "field": "trap_count",
+      "value": 0
+    },
+    {
+      "type": "state_eq",
+      "field": "quarantined_count",
+      "value": 0
+    }
+  ]
+}

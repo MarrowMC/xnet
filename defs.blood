@@ -281,43 +281,44 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     let p_error: u64 = add_bool_prop(mut pack, "error", 0u16)
     let err_props: [u64; 1] = [p_error]
 
-    // Tool tiers: 1 = stone, 2 = iron (matching upstream needs_stone_tool / needs_iron_tool tags).
+    // BlockDef.min_tool_tier: 0 = hand, 1 = wood, 2 = stone, 3 = iron, 4+ = diamond
+    // (matching data/minecraft/tags/block/needs_stone_tool.json and needs_iron_tool.json).
     let machine_flags: u32 = content.BLK_OPAQUE | content.BLK_REQUIRES_TOOL
     add_block_with_item(mut pack, BLK_CONTROLLER,
-        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
         0u32, true)
     let _ = pack.set_block_state_props(RES_NS, BLK_CONTROLLER, err_props)
 
     add_block_with_item(mut pack, BLK_ROUTER,
-        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
         0u32, true)
     let _ = pack.set_block_state_props(RES_NS, BLK_ROUTER, err_props)
 
     add_block_with_item(mut pack, BLK_WIRELESS_ROUTER,
-        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
         0u32, true)
     let _ = pack.set_block_state_props(RES_NS, BLK_WIRELESS_ROUTER, err_props)
 
     // Antennas (non-occluding cutout, iron pickaxe).
     let ant_flags: u32 = content.BLK_SUB_BOX_SHAPE | content.BLK_REQUIRES_TOOL | content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT
     add_block_with_item(mut pack, BLK_ANTENNA_BASE,
-        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, 0u16, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_CUTOUT, ant_flags, 0u16, MAP_COLOR_METAL),
         0u32, false)
     add_block_with_item(mut pack, BLK_ANTENNA,
-        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
         0u32, false)
     add_block_with_item(mut pack, BLK_ANTENNA_DISH,
-        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
         0u32, false)
     add_antenna_shapes(mut pack)
 
     // Redstone proxies (solid redstone-conducting full cubes, stone pickaxe).
     let proxy_flags: u32 = content.BLK_OPAQUE
     add_block_with_item(mut pack, BLK_REDSTONE_PROXY,
-        make_block_def(2.0f32, 1u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
         0u32, false)
     add_block_with_item(mut pack, BLK_REDSTONE_PROXY_UPD,
-        make_block_def(2.0f32, 1u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
         0u32, true)
 
     // Facade (full-cube, non-occluding so glass/cutout mimics never X-ray neighbors;
@@ -325,7 +326,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     let facade_blk_flags: u32 = content.BLK_EMITS_REDSTONE | content.BLK_NO_REDSTONE_CONDUCT | content.BLK_NO_SUFFOCATE
     let facade_itm_flags: u32 = content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT | content.ITEM_USE_FIRST | content.ITEM_STACKABLE_META
     add_block_with_item(mut pack, BLK_FACADE,
-        make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, facade_blk_flags, 0u16, MAP_COLOR_METAL),
+        make_block_def(1.0f32, 3u8, content.RENDER_CUTOUT, facade_blk_flags, 0u16, MAP_COLOR_METAL),
         facade_itm_flags, false)
     let fac_ex: content.BlockExtras = content.block_extras_default()
     fac_ex.flags = content.MBLX_NEIGHBOR_EVENT | content.MBLX_EMPTY_OCCLUSION
@@ -333,7 +334,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
 
     // Standalone Machine Frame (MIT RFToolsBase compatibility).
     add_block_with_item(mut pack, BLK_MACHINE_FRAME,
-        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, 0u16, MAP_COLOR_METAL),
+        make_block_def(2.0f32, 3u8, content.RENDER_SOLID, machine_flags, 0u16, MAP_COLOR_METAL),
         0u32, false)
 
     // 5 Network Cables, 5 Connectors, 5 Advanced Connectors.
@@ -346,7 +347,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         let mc: u32 = color_map_rgb(col)
         let cp: str = cable_path(.Cable, col)
         add_block_with_item(mut pack, cp,
-            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, cable_flags, content.STATE_WATERLOGGED, mc),
+            make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, cable_flags, content.STATE_WATERLOGGED, mc),
             0u32, true)
         let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
         add_netcable_shapes(mut pack, cp)
@@ -356,7 +357,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         let mc: u32 = color_map_rgb(col)
         let cp: str = cable_path(.Connector, col)
         add_block_with_item(mut pack, cp,
-            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
+            make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
             content.ITEM_STACKABLE_META, true)
         let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
         add_connector_shapes(mut pack, cp)
@@ -366,7 +367,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         let mc: u32 = color_map_rgb(col)
         let cp: str = cable_path(.AdvancedConnector, col)
         add_block_with_item(mut pack, cp,
-            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
+            make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
             content.ITEM_STACKABLE_META, true)
         let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
         add_connector_shapes(mut pack, cp)

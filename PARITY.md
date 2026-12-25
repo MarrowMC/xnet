@@ -85,4 +85,10 @@
   - `marrow fuse --compile --release`: `2,759,424 B`, `744` assets (`320 c:*` tags), `0` warnings.
   - `marrow fuzz`: `0` violations and `0` traps across CI seed `0x6D6172726F77` (`200x100`, `fault_rate=0.05`, both `auto` and `strict` oracles; down from `13` violations on `v0.0.1`), stress seed `0xC0FFEE1234567890` (`200x100`, `fault_rate=0.25`), and all `9/9` saved local and CI `repro-*.json` replays.
   - `tests/e2e/06_conservation_sanity_720p.json` (`1280x720`, `guiScale: 2`, `relaunch=true`, `--strict-input --strict-logs --require-runtime`): `202/202` passed (`0` traps, `0` quarantined).
-- **Release status:** `SHIPPED` (`v0.0.2` pre-release, staged for Marrow `v0.3.9`).
+- **`v0.0.3` tool-tier and placement-facing receipts (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`):**
+  - `marrow check . --strict-wiring`: passed (`1` package, `12` edges, `0` cycles, `0` upward deps, `0` violations).
+  - `marrow test .`: `17/17` passed (adds `block_min_tool_tiers_and_machine_placement_facing` auditing all 25 blocks and `facing_from_entity`).
+  - `marrow fuse --compile --release`: `2,763,520 B`, `744` assets (`320 c:*` tags), `0` warnings.
+  - `marrow fuzz`: `0` violations and `0` traps on CI seed `0x6D6172726F77` (`200x100`, `fault_rate=0.05`) and stress seed `0xC0FFEE1234567890` (`200x100`, `fault_rate=0.25`).
+  - `tests/e2e/07_tool_tier_and_facing_720p.json` (`xnet` + `theoneprobe` `v0.0.1`, `1280x720`, `guiScale: 2`, `--strict-input --strict-logs --require-runtime`): `119/119` passed (`0` traps, `0` quarantined).
+- **Release status:** `SHIPPED` (`v0.0.3` pre-release, staged for Marrow `v0.3.9`).
