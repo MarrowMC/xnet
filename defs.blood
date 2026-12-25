@@ -322,11 +322,14 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
 
     // Facade (full-cube, non-occluding so glass/cutout mimics never X-ray neighbors;
     // item intercepts useOn on any block to copy mimic or apply to a cable/connector).
-    let facade_blk_flags: u32 = content.BLK_EMITS_REDSTONE | content.BLK_NO_REDSTONE_CONDUCT
+    let facade_blk_flags: u32 = content.BLK_EMITS_REDSTONE | content.BLK_NO_REDSTONE_CONDUCT | content.BLK_NO_SUFFOCATE
     let facade_itm_flags: u32 = content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT | content.ITEM_USE_FIRST | content.ITEM_STACKABLE_META
     add_block_with_item(mut pack, BLK_FACADE,
         make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, facade_blk_flags, 0u16, MAP_COLOR_METAL),
-        facade_itm_flags, true)
+        facade_itm_flags, false)
+    let fac_ex: content.BlockExtras = content.block_extras_default()
+    fac_ex.flags = content.MBLX_NEIGHBOR_EVENT | content.MBLX_EMPTY_OCCLUSION
+    let _fe: bool = pack.set_block_extras(RES_NS, BLK_FACADE, fac_ex)
 
     // Standalone Machine Frame (MIT RFToolsBase compatibility).
     add_block_with_item(mut pack, BLK_MACHINE_FRAME,

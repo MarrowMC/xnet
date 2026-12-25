@@ -5,7 +5,7 @@
 - **Pinned Commit SHA:** `8ba5f863a30b9007c3c88b4a2e91cd2cfae2d846`
 - **Upstream License:** MIT (`LICENSE-UPSTREAM`, blob `853b46db127831eb9f8e8a7a8576e41c98619be4`)
 - **Standalone Compat Reference:** `https://github.com/McJtyMods/RFToolsBase` (`26.3_neo`, commit `575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT, `LICENSE-RFTOOLSBASE`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.7"`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+` / `e7bb5f0f+`, `SDK_SCHEMA_HASH = 0x726AA560EC18A9F7`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
 - **Resource namespace:** `xnet` (matches upstream `XNet.MODID`)
 
 ## Summary
@@ -17,12 +17,12 @@
 | Creative tabs | 1 | 1 | 0 | 0 | `xnet:xnet` (`itemGroup.xnet`), icon `xnet:controller` |
 | Data components | 6 | 7 | 0 | 0 | Canonical unwrapped `MCP1` (+ `marrow:mimic`, `marrow:energy`, `xnet:filter_module_data`) |
 | Channel types | 4 (+ none) | 4 (+ none) | 0 | 0 | `xnet.item`, `xnet.fluid`, `xnet.energy`, `xnet.logic` (8 per controller) |
-| Recipes | 37 | 39 | 0 | 0 | All 37 upstream (`#c:machine_frames`) + `machine_frame` + `filter_module` |
+| Recipes | 37 | 39 | 0 | 0 | All 37 upstream (`#c:machine_frames`) + `machine_frame` + `filter_module`; `include_c_tags: true` |
 | Recipe advancements | 37 | 39 | 0 | 0 | All 39 migrated to `26.4.1` (`"recipes"` trigger field) |
 | Loot tables | 11 | 25 | 0 | 0 | One per block; stateful blocks drop `MCP1` atomically via `suppress_vanilla_drops()` |
 | Tags | 7 | 9 | 0 | 0 | 3 `xnet` item tags, 4 `minecraft` block tags, 2 `c` compat tags (`machine_frames`, `filter_modules`) |
 | GUIs | 4 | 6 | 0 | 0 | Controller, Router, Wireless Router, Connector + Filter Module + Config (`OPEN_CONFIG`) |
-| Copy/Paste (OS clipboard) | 2 | 0 | 2 | 0 | Full JSON encode/decode + in-session copy/paste + `Ui.set_clipboard` (`<=16 KiB`) work; external OS clipboard read (`Ui.get_clipboard`) and `>16 KiB` write (`Ui.set_clipboard_large`) await `GAP-XNET-01` (Pillar L / `GAP-BG2-02`) |
+| Copy/Paste (OS clipboard) | 2 | 2 | 0 | 0 | Real OS clipboard via `Ui.get_clipboard` / `Ui.set_clipboard_large` up to `2 MiB`, chunked `32 KiB` C2S/S2C transport, fail-closed JSON validation |
 | Commands | 1 active (+3 legacy) | 5 | 0 | 0 | `/xnet config`, `check`, `rebuild`, `dump`, `testsetup [pos]` (Brigadier `MCMD`) |
 | Config options | 22 | 22 | 0 | 0 | All 20 int + 1 bool + `unsidedBlocks` list, exact defaults & ranges |
 | Sounds / Entities / Fluids / Worldgen / Keybinds | 0 | 0 | 0 | 0 | Upstream registers none |
@@ -38,13 +38,13 @@
 | `xnet:antenna_base` | Non-occluding cutout, iron pickaxe, `2.0`, Metal, `MSH2` stepped base + mast | `done` | Converted from `antenna_base.obj` to vanilla JSON |
 | `xnet:antenna` | `facing` (4-way), non-occluding cutout, iron pickaxe, `2.0`, Metal, `MSH2` | `done` | 1 = Tier 1 (`100`), 2 = Tier 2 (`500`); converted from `antenna.obj` |
 | `xnet:antenna_dish` | `facing` (4-way), non-occluding cutout, iron pickaxe, `2.0`, Metal, `MSH2` | `done` | Infinite / cross-dimension; converted from `antenna_dish.obj` |
-| `xnet:redstone_proxy` | Solid opaque redstone conductor, stone pickaxe tag, `2.0`, Metal | `done` | Matches upstream plain `Block`; note `hcRedstoneSetSided` notifies 2-hop neighbors on strong-power changes (minor P2 note in blocker doc) |
-| `xnet:redstone_proxy_upd` | Solid opaque redstone conductor, stone pickaxe tag, `2.0`, Metal, `MBLX_NEIGHBOR_EVENT` | `done` | Loop-free (no proxy-to-proxy ping-pong) |
-| `xnet:netcable_{blue,red,yellow,green,routing}` | 6-way `MBSP` `none\|cable\|block` + `waterlogged`, `1.0`, Metal, 64 `MSH2` shapes each | `done` | Exact 6-sprite multipart cap patterns; zero cross-color connect |
+| `xnet:redstone_proxy` | Solid opaque redstone conductor, stone pickaxe tag, `2.0`, Metal | `done` | Matches upstream plain `Block`; note `hcRedstoneSetSided` sends 2-hop updates on strong-power changes |
+| `xnet:redstone_proxy_upd` | Solid opaque redstone conductor, stone pickaxe tag, `2.0`, Metal, `MBLX_NEIGHBOR_EVENT` | `done` | Loop-free (no proxy-to-proxy ping-pong); verified live lighting `redstone_lamp` |
+| `xnet:netcable_{blue,red,yellow,green,routing}` | 6-way `MBSP` `none\|cable\|block` + `waterlogged`, `1.0`, Metal, 64 `MSH2` shapes each | `done` | Exact 6-sprite multipart cap patterns, capped arm ends (`cullface`), zero cross-color connect |
 | `xnet:connector_{blue,red,yellow,green,routing}` | 6-way `MBSP` + `waterlogged`, `1.0`, Metal, 729 `MSH2` shapes, sided redstone, `PortBus` energy input, `MCP1` drop | `done` | Preserves `ConsumerId`, `name`, `enabled_mask`, `energy` on break |
-| `xnet:advanced_connector_{blue,red,yellow,green,routing}` | Same as connector + `facingOverride`, 5t/10t speeds, higher RF/fluid caps, 12 `LogicFilter` gates + impulse | `done` | Single-face furnace UP/SIDE/DOWN verified |
-| `xnet:facade` (full-cube & cutout mimic) | Full-cube non-occluding, `1.0`, Metal, `Gpu.set_block_mimic` (AO + biome tint), `marrow:retextured` item, peel-on-break | `done` | Verified live with biome-tinted `grass_block`, x-ray wireframe, peel-off, and reload |
-| `xnet:facade` (non-full-cube mimic `VoxelShape`) | Upstream `GenericCableBlock.getShape` delegates to `mimic.getShape(world, pos, context)` for slabs/stairs/fences | `blocked:GAP-XNET-02` | `WorldWrite.set_block_imitate` currently exposes only `IMITATE_CLONE_ITEM \| IMITATE_DESTROY_PROGRESS`; awaits `IMITATE_SHAPE` (0 hook bits, 0 new opcodes) |
+| `xnet:advanced_connector_{blue,red,yellow,green,routing}` | Same as connector + `facingOverride`, 5t/10t speeds, higher RF/fluid caps, 12 `LogicFilter` gates + impulse | `done` | Single-face furnace UP/SIDE/DOWN verified live |
+| `xnet:facade` (full-cube & cutout mimic) | Non-occluding (`MBLX_EMPTY_OCCLUSION`, `BLK_NO_SUFFOCATE`), `1.0`, Metal, `Gpu.set_block_mimic` (AO + biome tint), `marrow:retextured` item, peel-on-break | `done` | Verified live with biome-tinted `grass_block`, x-ray wireframe, peel-off, and reload |
+| `xnet:facade` (non-full-cube mimic `VoxelShape`) | `WorldWrite.set_block_imitate` with `IMITATE_SHAPE \| IMITATE_COLLISION_SHAPE`, synced to clients and restored on reload | `done` | Verified live for `oak_slab` (`y=64.5`), `oak_stairs` (`y=64.5`/`65.0`), and `oak_fence` (4x4 outline, side pass-through, horizontal stop `z=5.75`) before & after reload; `>1.0`-tall vertical drop edge case filed as `MarrowMC/marrow#827` (no `xnet` change needed) |
 | `xnet:machine_frame` | Solid opaque, iron pickaxe, `2.0`, Metal, `#c:machine_frames` | `done` | Standalone MIT RFToolsBase compatibility |
 | `xnet:connector_upgrade` | Max stack 64, in-place upgrade preserving `ConsumerId`, name, sides, energy, facade, channel settings | `done` | Consumes 1 in Survival, 0 in Creative; added to creative tab |
 | `xnet:filter_module` | Max stack 1, 30 ghost slots, tags, BL/Dmg/NBT/Mod, sneak-RMB container copy, `#c:filter_modules` | `done` | Standalone MIT RFToolsBase compatibility for Controller slots 1-4 |
@@ -61,20 +61,22 @@
 | Wireless Router (Tier 1/2/Dish, cross-dimension, mutual `inRange`, public/private owner, 10t broadcast, 40t expiry, RF cost) | `done` | Verified in unit tests and live E2E |
 | `CableWorldRenderer` x-ray wireframe (20-block radius, held cable/connector/facade, sneaking toggle) | `done` | `Gpu.line_draw` + `BEAM_NO_DEPTH` |
 | Double-click 5-second block highlight from `GuiController` | `done` | `HIGHLIGHT_TICKS = 100`, `BEAM_NO_DEPTH` pulsing box |
-| `GuiController` `Up`/`Down` nav, search highlight (block & connector name), confirm-remove modal, two-step `Escape` | `done` | `Ctrl+C` / `Ctrl+V` wired |
-| Copy/Paste connector & whole-channel JSON (OS clipboard read & `>16 KiB` write) | `blocked:GAP-XNET-01` | JSON codec + `calculate_matching_score` + `unsidedBlocks` + in-session copy/paste + `Ui.set_clipboard` (`<=16 KiB`) complete; awaits `Ui.get_clipboard` and `Ui.set_clipboard_large` (`GAP-BG2-02` / Pillar L) |
+| `GuiController` `Up`/`Down` nav, search highlight (block & connector name), confirm-remove modal, two-step `Escape` | `done` | `Ctrl+C` / `Ctrl+V` wired to real OS clipboard |
+| Copy/Paste connector & whole-channel JSON (OS clipboard up to `2 MiB`) | `done` | `Ui.get_clipboard` (256 KiB chunked read) + `Ui.set_clipboard_large`, `32 KiB` paced `PasteChunk`/`JsonClipChunk` transport, `calculate_matching_score`, `unsidedBlocks`, `controllerMaxPaste`, fail-closed malformed JSON; verified live with `21,322 B` channel copy/paste and `not-json{` rejection |
 | Persistence (`XNSV` v1, CRC-32, `BlobId`/`NetworkId`/`ConsumerId`, `MCP1` pinning, no ghost screens) | `done` | Fail-closed on truncation, bad header, or CRC mismatch |
-| Cross-mod `PortBus` interop (`storagedrawers`, `theoneprobe`, `functionalstorage`) | `done` | `port_sync_state` mirrors live RF/FE for `The One Probe` |
+| Cross-mod `PortBus` interop (`storagedrawers`, `theoneprobe`, `functionalstorage`) | `done` | `port_sync_state` mirrors live RF/FE for `The One Probe`; verified live across all 4 mods |
 | Non-applicable external-mod hooks (`Forestry`, `RFToolsControl`, `RFTools StorageScanner`, `Patchouli`, `WAILA`) | `n/a` | Optional third-party mods not present in standalone Marrow |
 
-## 3. Verification Receipts (MC `26.4.1`, `snap-a9c13590`)
+## 3. Verification Receipts (MC `26.4.1`, `snap-e7bb5f0f`)
 
-- **Row totals (Sections 1-2):** `26` done, `2` blocked (`GAP-XNET-01`, `GAP-XNET-02`), `1` n/a.
+- **Row totals (Sections 1-2):** `28/28` applicable `done`, `0` blocked, `0` remaining, `1` `n/a`.
 - **Static check:** `marrow check . --strict-wiring` passed (`1` package, `12` edges, `0` cycles, `0` upward deps, `0` violations).
-- **Unit & property tests:** `marrow test .` passed `12/12` (including `@budget(max_heap_allocs: 0)`, 1,000-step conservation fuzz, 500-click inventory conservation, `XNSV` v1 CRC-32, and `SimHost` lifecycle).
-- **Live E2E (`--strict-input --strict-logs --require-runtime`, `0` traps, `0` quarantined):**
+- **Unit & property tests:** `marrow test .` passed `14/14` (`161` `@budget(max_heap_allocs: 0)` annotations, 1,000-step conservation fuzz, 500-click inventory conservation, `XNSV` v1 CRC-32, `> 32 KiB` and `300,000 B` clipboard + chunked codec + malformed-JSON fail-closed, slab/stair/fence `IMITATE_SHAPE | IMITATE_COLLISION_SHAPE` reload, and `SimHost` lifecycle).
+- **Live E2E (`--strict-input --strict-logs --require-runtime`, `0` traps, `0` quarantined, `1,471/1,471` total):**
   - `tests/e2e/01_full_gameplay_720p.json` (`1280x720`, `guiScale: 2`, `relaunch=true`): `497/497` passed.
   - `tests/e2e/02_ultrawide_1440p.json` (`3440x1440`, `guiScale: 3`): `75/75` passed.
   - `tests/e2e/03_coload_portbus_720p.json` (`xnet` + `storagedrawers` + `functionalstorage` + `theoneprobe`): `305/305` passed.
   - `tests/e2e/04_coload_top_energy_720p.json` (`xnet` + `theoneprobe`): `32/32` passed.
-- **Release status:** `BLOCKED_ON_CORE` (untagged) pending `GAP-XNET-01` (OS clipboard read / `> 16 KiB` write) and `GAP-XNET-02` (`IMITATE_SHAPE` for non-full-cube facade mimics).
+  - `tests/e2e/05_clipboard_and_facade_shapes_720p.json` (`1280x720`, `guiScale: 2`, `relaunch=true`): `562/562` passed.
+  - 4-mod `/xnet testsetup 0 64 0` co-load re-test (post-`#806`): `26/26` and `21/21` passed (`0` `PORT_MIRROR_PUBLISH_FAIL`).
+- **Release status:** `SHIPPED` (`v0.0.1` pre-release, staged for Marrow `v0.3.9`).

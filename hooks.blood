@@ -57,6 +57,14 @@ pub struct XnLiveState {
     pub pending_mimics: Vec<(Pos3, str)>
     /// True when the client must clear and re-apply all `Gpu.set_block_mimic` overrides.
     pub need_resync_mimics: bool
+    /// True when the server must re-apply all facade `WorldWrite.set_block_imitate` shape overrides.
+    pub need_resync_imitates: bool
+    /// Per-player server-side reassemblers for `> 32 KiB` chunked paste JSON uploads.
+    pub c2s_paste_rx: Map<u32, PasteChunkRx>
+    /// Active server-side streaming S2C clipboard JSON downloads for remote players.
+    pub s2c_clip_tx: Vec<S2cClipTx>
+    /// Next monotonic S2C clipboard transfer ID.
+    pub next_s2c_clip_tx_id: u32
     /// True when Blood-range `MCP1` entries must be pushed to the host on next server tick.
     pub need_reintern_components: bool
     /// True when all `PortBus` endpoints must be re-registered on next server tick.
@@ -96,6 +104,10 @@ priv fn new_live_box() -> XnStateBox {
             pending_state_sync: Vec.new<Pos3>(),
             pending_mimics: Vec.new<(Pos3, str)>(),
             need_resync_mimics: false,
+            need_resync_imitates: false,
+            c2s_paste_rx: Map.new<u32, PasteChunkRx>(),
+            s2c_clip_tx: Vec.new<S2cClipTx>(),
+            next_s2c_clip_tx_id: 0u32,
             need_reintern_components: false,
             need_resync_ports: false,
             need_resync_redstone: false,
@@ -528,8 +540,79 @@ priv fn send_s2c(pid: u32, pkt: S2cPacket) needs { marrow.Net } {
     let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), raw.view_of())
 }
 
-priv fn broadcast_mimic(mut st: XnLiveState, pos: Pos3, state_name: str) needs { marrow.WorldRead, marrow.Net } {
+priv const FACADE_IMITATE_FLAGS: u32 = marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE
+
+priv fn apply_facade_imitate(pos: Pos3, state_name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if state_name.is_empty() || state_name == "xnet:facade" {
+        let _ = marrow.WorldWrite.set_block_imitate(pos.dim, pos.x, pos.y, pos.z, 0u32, 0.0f32, 0u32)
+    } else if marrow.WorldRead.block_state_id(state_name) is .Some(msid) {
+        let _ = marrow.WorldWrite.set_block_imitate(pos.dim, pos.x, pos.y, pos.z, msid, 0.0f32, FACADE_IMITATE_FLAGS)
+    }
+}
+
+priv fn resync_all_imitates(w: XNetWorld) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0u64..w.cables.len() {
+        let ms: str = w.cables[i].mimic_state.clone()
+        if !ms.is_empty() && ms != "xnet:facade" {
+            apply_facade_imitate(w.cables[i].pos, ms)
+        }
+    }
+}
+
+priv fn send_s2c_clipboard(mut st: XnLiveState, pid: u32, move js: str) needs { marrow.Net } {
+    if pid == 0u32 { return }
+    if js.len() <= NET_JSON_CHUNK_BYTES {
+        send_s2c(pid, .JsonToClipboard { json: move js })
+        return
+    }
+    let raw: [u8] = js
+    let buf: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { buf.push(raw[i]) }
+    st.next_s2c_clip_tx_id = if st.next_s2c_clip_tx_id == 0xFFFF_FFFFu32 { 1u32 } else { st.next_s2c_clip_tx_id + 1u32 }
+    // Replace any prior in-flight clipboard transfer for this player.
+    let kept: Vec<S2cClipTx> = Vec.new<S2cClipTx>()
+    let old: Vec<S2cClipTx> = std.mem.replace<Vec<S2cClipTx>>(mut st.s2c_clip_tx, Vec.new<S2cClipTx>())
+    for i in 0u64..old.len() {
+        if old[i].player_id != pid {
+            let item: S2cClipTx = std.mem.replace<S2cClipTx>(mut old[i], S2cClipTx { player_id: 0u32, tx_id: 0u32, data: Vec.new<u8>(), offset: 0u64 })
+            kept.push(move item)
+        }
+    }
+    kept.push(S2cClipTx { player_id: pid, tx_id: st.next_s2c_clip_tx_id, data: move buf, offset: 0u64 })
+    st.s2c_clip_tx = move kept
+}
+
+priv fn flush_s2c_clip_tx(mut st: XnLiveState) needs { marrow.Net } {
+    if st.s2c_clip_tx.is_empty() { return }
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let q: Vec<S2cClipTx> = std.mem.replace<Vec<S2cClipTx>>(mut st.s2c_clip_tx, Vec.new<S2cClipTx>())
+    let rem_q: Vec<S2cClipTx> = Vec.new<S2cClipTx>()
+    let budget: u32 = NET_JSON_CHUNKS_PER_TICK
+    for i in 0u64..q.len() {
+        let tx: S2cClipTx = std.mem.replace<S2cClipTx>(mut q[i], S2cClipTx { player_id: 0u32, tx_id: 0u32, data: Vec.new<u8>(), offset: 0u64 })
+        let tlen: u64 = tx.data.len()
+        while budget > 0u32 && tx.offset < tlen {
+            let rem: u64 = tlen - tx.offset
+            let step: u64 = if rem < NET_JSON_CHUNK_BYTES { rem } else { NET_JSON_CHUNK_BYTES }
+            let part: Vec<u8> = Vec.with_capacity<u8>(step)
+            let dv: [u8] = tx.data.view_of()
+            for k in 0u64..step { part.push(dv[tx.offset + k]) }
+            let raw: Vec<u8> = encode_s2c(.JsonClipChunk { tx_id: tx.tx_id, total_len: tlen.to_u32(), offset: tx.offset.to_u32(), data: move part })
+            if !marrow.Net.send_player(tx.player_id, ch, raw.view_of()) {
+                budget = 0u32
+                break
+            }
+            tx.offset += step
+            budget -= 1u32
+        }
+        if tx.offset < tlen { rem_q.push(move tx) }
+    }
+    st.s2c_clip_tx = move rem_q
+}
+
+priv fn broadcast_mimic(mut st: XnLiveState, pos: Pos3, state_name: str) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
     let eff: str = if state_name == "xnet:facade" { "" } else { state_name.clone() }
+    apply_facade_imitate(pos, eff)
     st.pending_mimics.push((pos, eff.clone()))
     let raw: Vec<u8> = encode_s2c(.MimicSet { pos: pos, state_name: move eff })
     let ch: u64 = marrow.channel_hash(CHAN_S2C)
@@ -596,6 +679,7 @@ priv fn sync_active_screen_cfg(st: XnLiveState) needs { marrow.Save } {
 }
 
 priv fn close_player_session(mut st: XnLiveState, pid: u32, now_tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let _ = st.c2s_paste_rx.remove(pid)
     if st.sessions.remove(pid) is .Some(old) {
         if !ItemStack.is_empty(old.carried) {
             let inv: PlayerInv = read_player_inv(st, pid, old.carried, now_tick)
@@ -681,13 +765,44 @@ priv fn open_player_session(
 }
 
 priv fn flush_ui_outbox(mut st: XnLiveState) needs { marrow.Net } {
-    if st.ui.outbox.is_empty() { return }
     let ch: u64 = marrow.channel_hash(CHAN_C2S)
-    for i in 0u64..st.ui.outbox.len() {
-        let raw: Vec<u8> = encode_c2s(st.ui.outbox[i])
-        let _ = marrow.Net.send_server(ch, raw.view_of())
+    if !st.ui.outbox.is_empty() {
+        for i in 0u64..st.ui.outbox.len() {
+            let raw: Vec<u8> = encode_c2s(st.ui.outbox[i])
+            let _ = marrow.Net.send_server(ch, raw.view_of())
+        }
+        st.ui.outbox.clear()
     }
-    st.ui.outbox.clear()
+    if st.ui.pending_paste_tx is .Some(_) {
+        let tx_o: Option<PasteChunkTx> = std.mem.replace<Option<PasteChunkTx>>(mut st.ui.pending_paste_tx, .None)
+        if tx_o is .Some(tx0) {
+            let tx: PasteChunkTx = move tx0
+            let tlen: u64 = tx.data.len()
+            let sent: u32 = 0u32
+            while sent < NET_JSON_CHUNKS_PER_TICK && tx.offset < tlen {
+                let rem: u64 = tlen - tx.offset
+                let step: u64 = if rem < NET_JSON_CHUNK_BYTES { rem } else { NET_JSON_CHUNK_BYTES }
+                let part: Vec<u8> = Vec.with_capacity<u8>(step)
+                let dv: [u8] = tx.data.view_of()
+                for k in 0u64..step { part.push(dv[tx.offset + k]) }
+                let pkt: C2sPacket = C2sPacket {
+                    screen_id: tx.screen_id,
+                    screen_rev: tx.screen_rev,
+                    body: .PasteChunk {
+                        tx_id: tx.tx_id, is_channel: tx.is_channel, channel: tx.channel, sp: tx.sp,
+                        total_len: tlen.to_u32(), offset: tx.offset.to_u32(), data: move part,
+                    },
+                }
+                let raw: Vec<u8> = encode_c2s(pkt)
+                if !marrow.Net.send_server(ch, raw.view_of()) { break }
+                tx.offset += step
+                sent += 1u32
+            }
+            if tx.offset < tlen {
+                st.ui.pending_paste_tx = .Some(move tx)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,10 +1280,10 @@ pub fn handle_c2s_packet(
             match encode_connector_json(st.world, ci_u.to_u64(), channel.to_u64(), sp) {
                 .Some(js) => {
                     if st.local_screen_pid == pid {
-                        st.ui.clip_json = js.clone()
-                        st.ui.pending_clip_out = js.clone()
+                        st.ui.pending_clip_out = move js
+                    } else {
+                        send_s2c_clipboard(mut st, pid, move js)
                     }
-                    send_s2c(pid, .JsonToClipboard { json: move js })
                 },
                 .None => {
                     send_s2c(pid, .ControllerMsg { text: "Error copying connector!", is_error: true })
@@ -1185,15 +1300,16 @@ pub fn handle_c2s_packet(
             let res: Option<str> = provide { LiveXnRead(0u8) } { encode_channel_json(st.world, ci_u.to_u64(), channel.to_u64()) }
             match res {
                 .Some(js) => {
+                    let msg: str = "Copied channel (${js.len()} B)"
                     if st.local_screen_pid == pid {
-                        st.ui.clip_json = js.clone()
-                        st.ui.pending_clip_out = js.clone()
-                        st.ui.modal_text = "Copied channel"
+                        st.ui.pending_clip_out = move js
+                        st.ui.modal_text = move msg
                         st.ui.modal_is_error = false
                         st.ui.modal_confirm_rm_ch = -1i32
+                    } else {
+                        send_s2c_clipboard(mut st, pid, move js)
+                        send_s2c(pid, .ControllerMsg { text: move msg, is_error: false })
                     }
-                    send_s2c(pid, .JsonToClipboard { json: move js })
-                    send_s2c(pid, .ControllerMsg { text: "Copied channel", is_error: false })
                 },
                 .None => {
                     send_s2c(pid, .ControllerMsg { text: "Channel does not support this!", is_error: true })
@@ -1219,6 +1335,58 @@ pub fn handle_c2s_packet(
             if sess.screen_id != SCREEN_CONTROLLER { return }
             let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
             let err: str = provide { LiveXnRead(0u8) } { paste_channel_json(mut st.world, ci_u.to_u64(), channel.to_u64(), json) }
+            if !err.is_empty() {
+                if st.local_screen_pid == pid {
+                    st.ui.modal_text = err.clone()
+                    st.ui.modal_is_error = true
+                    st.ui.modal_confirm_rm_ch = -1i32
+                }
+                send_s2c(pid, .ControllerMsg { text: move err, is_error: true })
+            }
+            if st.world.dirty { marrow.Save.mark_dirty() }
+        },
+        .PasteChunk { tx_id, is_channel, channel, sp, total_len, offset, data } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            if tx_id == 0u32 || total_len == 0u32 || total_len.to_u64() > MAX_PASTE_JSON_BYTES {
+                let _ = st.c2s_paste_rx.remove(pid)
+                return
+            }
+            if data.is_empty() || data.len() > NET_JSON_CHUNK_BYTES || offset.to_u64() + data.len() > total_len.to_u64() {
+                let _ = st.c2s_paste_rx.remove(pid)
+                return
+            }
+            let rx: PasteChunkRx = if offset == 0u32 {
+                PasteChunkRx {
+                    tx_id: tx_id, screen_rev: sess.screen_rev, is_channel: is_channel,
+                    channel: channel, sp: sp, total_len: total_len,
+                    buf: Vec.with_capacity<u8>(total_len.to_u64()),
+                }
+            } else {
+                let .Some(prev) = st.c2s_paste_rx.remove(pid) else { return }
+                if prev.tx_id != tx_id || prev.screen_rev != sess.screen_rev || prev.is_channel != is_channel
+                    || prev.channel != channel || prev.total_len != total_len || prev.buf.len() != offset.to_u64()
+                {
+                    return
+                }
+                move prev
+            }
+            let dv: [u8] = data.view_of()
+            for i in 0u64..dv.len() { rx.buf.push(dv[i]) }
+            if rx.buf.len() < total_len.to_u64() {
+                st.c2s_paste_rx.insert(pid, move rx)
+                return
+            }
+            let err: str = if !std.bytes.is_valid_utf8(rx.buf.view_of()) {
+                "Error pasting clipboard data!"
+            } else {
+                let js: str = std.text.from_utf8_slice(rx.buf.view_of()) ?? ""
+                let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+                if is_channel {
+                    provide { LiveXnRead(0u8) } { paste_channel_json(mut st.world, ci_u.to_u64(), channel.to_u64(), js) }
+                } else {
+                    paste_connector_json(mut st.world, ci_u.to_u64(), channel.to_u64(), rx.sp, js)
+                }
+            }
             if !err.is_empty() {
                 if st.local_screen_pid == pid {
                     st.ui.modal_text = err.clone()
@@ -1407,6 +1575,10 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
     sl[0u64].pending_mimics.clear()
     sl[0u64].pending_pid = 0u32
     sl[0u64].need_resync_mimics = true
+    sl[0u64].need_resync_imitates = false
+    sl[0u64].c2s_paste_rx = Map.new<u32, PasteChunkRx>()
+    sl[0u64].s2c_clip_tx.clear()
+    sl[0u64].ui.s2c_clip_rx = S2cClipRx.empty()
     sl[0u64].render.highlight_until = 0u64
     XnUiState.reset_screen(mut sl[0u64].ui)
     marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
@@ -1434,6 +1606,7 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
             sl[0u64].need_resync_ports = true
             sl[0u64].need_resync_redstone = true
             sl[0u64].need_resync_mimics = true
+            sl[0u64].need_resync_imitates = true
             sl[0u64].need_resync_all_cables = true
             true
         },
@@ -1468,6 +1641,7 @@ pub fn on_player_join() needs { marrow.Core, marrow.Net } {
     let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
     let ev: marrow.EventContext = marrow.Core.event_context()
     send_all_mimics_to(sl[0u64], ev.player_id)
+    sl[0u64].need_resync_imitates = true
 }
 
 /// Refunds any carried stack and closes the session when a player disconnects.
@@ -1520,6 +1694,11 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRea
         sl[0u64].need_resync_ports = false
         resync_all_ports(mut sl[0u64])
     }
+    if sl[0u64].need_resync_imitates {
+        sl[0u64].need_resync_imitates = false
+        resync_all_imitates(sl[0u64].world)
+    }
+    flush_s2c_clip_tx(mut sl[0u64])
     if sl[0u64].need_resync_redstone {
         sl[0u64].need_resync_redstone = false
         for i in 0u64..sl[0u64].world.cables.len() {
@@ -1584,6 +1763,9 @@ pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Gpu, marrow.Ui, marr
     let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
     sl[0u64].last_client_tick += 1u64
     flush_client_mimics(mut sl[0u64])
+    if sl[0u64].ui.pending_paste_tx.is_some() {
+        flush_ui_outbox(mut sl[0u64])
+    }
 
     if sl[0u64].ui.pending_open_config {
         sl[0u64].ui.pending_open_config = false
@@ -1787,8 +1969,12 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
                     sl[0u64].need_resync_mimics = true
                 },
                 .JsonToClipboard { json } => {
-                    sl[0u64].ui.clip_json = json.clone()
                     sl[0u64].ui.pending_clip_out = move json
+                },
+                .JsonClipChunk { tx_id, total_len, offset, data } => {
+                    if S2cClipRx.push(mut sl[0u64].ui.s2c_clip_rx, tx_id, total_len, offset, data.view_of()) is .Some(js) {
+                        sl[0u64].ui.pending_clip_out = move js
+                    }
                 },
                 .ControllerMsg { text, is_error } => {
                     sl[0u64].ui.modal_text = move text
