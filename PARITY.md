@@ -5,7 +5,7 @@
 - **Pinned Commit SHA:** `8ba5f863a30b9007c3c88b4a2e91cd2cfae2d846`
 - **Upstream License:** MIT (`LICENSE-UPSTREAM`, blob `853b46db127831eb9f8e8a7a8576e41c98619be4`)
 - **Standalone Compat Reference:** `https://github.com/McJtyMods/RFToolsBase` (`26.3_neo`, commit `575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT, `LICENSE-RFTOOLSBASE`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
 - **Resource namespace:** `xnet` (matches upstream `XNet.MODID`)
 
 ## Summary
