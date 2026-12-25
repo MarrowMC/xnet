@@ -1,0 +1,350 @@
+namespace xnet
+
+// Declarative `/xnet` command handler (`config`, `check`, `rebuild`, `dump`, `testsetup [x y z]`).
+// Strictly enforces `CommandEvent.perm_level` on every privileged subcommand.
+
+/// Outcome of executing a `/xnet` command.
+pub struct CmdOutcome {
+    /// True when the command belonged to `/xnet` and was consumed.
+    pub handled: bool
+    /// True when the caller should open the local `GuiConfig` screen.
+    pub open_config: bool
+    /// True when cable blockstates and PortBus endpoints should be refreshed after `rebuild`/`testsetup`.
+    pub resync_world: bool
+    /// Reply lines sent to the player (or server log when `sender_id == 0`).
+    pub messages: Vec<str>
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1u64 }
+        let start: u64 = i
+        while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' { i += 1u64 }
+        if i > start {
+            let tok: str = std.text.from_utf8_slice(raw[start..i]) ?? ""
+            if !tok.is_empty() { out.push(move tok) }
+        }
+    }
+    out
+}
+
+priv fn set_blk_live(p: Pos3, state_name: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(sid) = marrow.WorldRead.block_state_id(state_name) else { return false }
+    marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, sid, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+}
+
+priv fn parse_coord(tok: str, base: i32) -> Option<i32> {
+    if tok == "~" { return .Some(base) }
+    if tok.starts_with("~") {
+        let raw: [u8] = tok
+        let rest: str = std.text.from_utf8_slice(raw[1u64..raw.len()]) ?? ""
+        let .Some(d) = parse_i64_strict(rest) else { return .None }
+        return .Some(clamp_i64(base.to_i64() + d, -30_000_000i64, 30_000_000i64).to_i32())
+    }
+    let .Some(v) = parse_i64_strict(tok) else { return .None }
+    .Some(clamp_i64(v, -30_000_000i64, 30_000_000i64).to_i32())
+}
+
+priv fn setup_item_ep(
+    mut w: XNetWorld,
+    ci: u64,
+    ch: u64,
+    conn_pos: Pos3,
+    conn_side: u8,
+    fov: u8,
+    mode: InsExtMode,
+    pri: i32,
+    limit: i32,
+    blacklist: bool,
+    filters: [u64],
+) {
+    let .Some(ki_u) = w.cable_by_pos.lookup(conn_pos) else { return }
+    let ki: u64 = ki_u.to_u64()
+    let cid: u32 = w.cables[ki].consumer_id
+    let adv: bool = w.cables[ki].kind == .AdvancedConnector
+    let s: ItemConnSettings = ItemConnSettings.defaults()
+    s.mode = mode
+    s.stack_mode = .Stack
+    s.speed = 2u8
+    s.priority = pri
+    s.count = if limit > 0i32 { limit } else { OPT_NONE_I32 }
+    s.blacklist = blacklist
+    let lim: u64 = if filters.len() < ITEM_FILTER_SIZE { filters.len() } else { ITEM_FILTER_SIZE }
+    for i in 0u64..lim {
+        s.filters[i] = ItemKey { hash: filters[i], meta_id: 0u32 }
+    }
+    let base: BaseConnSettings = BaseConnSettings.defaults()
+    base.facing_override = if adv { fov } else { FACE_NONE }
+    let e: ConnEntry = ConnEntry { consumer_id: cid, side: conn_side, base: base, kind: .Item { s: s } }
+    ConnEntry.sanitize(mut e, adv, w.config)
+    let _ = upsert_channel_conn(mut w, ci, ch, e)
+}
+
+/// Builds a standalone powered wireless XNet smelting + sorting test setup at `origin`
+/// (22 x 4 x 5 clear-space check matching upstream `TestSetupCommand`, using vanilla
+/// chests/furnaces/barrel and pre-charged XNet controllers/wireless routers with Antenna Dishes).
+priv fn run_testsetup(
+    mut w: XNetWorld,
+    origin: Pos3,
+    owner: Uuid128,
+    mut msgs: Vec<str>,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.config.max_published_channels < 2i64 {
+        msgs.push("The XNet test setup needs at least two published channels per routing network.")
+        return false
+    }
+    // Check 18 x 4 x 5 clear loaded volume: (x-1, y, z) .. (x+16, y+3, z+4).
+    for dx in -1i32..=16i32 {
+        for dy in 0i32..=3i32 {
+            for dz in 0i32..=4i32 {
+                let p: Pos3 = pos3(origin.dim, origin.x + dx, origin.y + dy, origin.z + dz)
+                if p.y < -64i32 || p.y > 319i32 || !marrow.WorldRead.is_loaded(p.dim, p.x >> 4i32, p.z >> 4i32) {
+                    msgs.push("The XNet test setup needs loaded space at ${p.x}, ${p.y}, ${p.z}.")
+                    return false
+                }
+                let sid: u32 = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+                if sid != 0u32 {
+                    msgs.push("The XNet test setup needs clear space. A block occupies ${p.x}, ${p.y}, ${p.z}.")
+                    return false
+                }
+                if dy == 0i32 && w.cable_by_pos.contains(pos3(p.dim, p.x, p.y - 1i32, p.z)) {
+                    msgs.push("The XNet test setup needs clearance from existing cables below ${p.x}, ${p.y}, ${p.z}.")
+                    return false
+                }
+            }
+        }
+    }
+
+    let d: i32 = origin.dim
+    let ox: i32 = origin.x
+    let oy: i32 = origin.y
+    let oz: i32 = origin.z
+
+    let p_ctrl_a: Pos3 = pos3(d, ox, oy, oz + 2i32)
+    let p_in: Pos3 = pos3(d, ox + 2i32, oy, oz + 1i32)
+    let p_f_iron: Pos3 = pos3(d, ox + 3i32, oy, oz + 3i32)
+    let p_f_cop: Pos3 = pos3(d, ox + 4i32, oy, oz + 3i32)
+    let p_rtr_a: Pos3 = pos3(d, ox + 6i32, oy, oz + 2i32)
+    let p_wr_a: Pos3 = pos3(d, ox + 8i32, oy, oz + 2i32)
+
+    let p_wr_b: Pos3 = pos3(d, ox + 10i32, oy, oz + 2i32)
+    let p_rtr_b: Pos3 = pos3(d, ox + 12i32, oy, oz + 2i32)
+    let p_out: Pos3 = pos3(d, ox + 14i32, oy, oz + 1i32)
+    let p_ctrl_b: Pos3 = pos3(d, ox + 15i32, oy, oz + 2i32)
+
+    // Vanilla containers & furnaces.
+    let _ = set_blk_live(p_in, "minecraft:chest[facing=south,type=single,waterlogged=false]")
+    let _ = set_blk_live(p_out, "minecraft:chest[facing=south,type=single,waterlogged=false]")
+    let _ = set_blk_live(p_f_iron, "minecraft:furnace[facing=south,lit=false]")
+    let _ = set_blk_live(p_f_cop, "minecraft:furnace[facing=south,lit=false]")
+
+    // Blue network (x+1..x+5): single-face Advanced Connectors on the two furnaces!
+    for dx in 1i32..=5i32 {
+        let cp: Pos3 = pos3(d, ox + dx, oy, oz + 2i32)
+        let k: CableKind = if dx == 3i32 || dx == 4i32 { .AdvancedConnector } else { .Connector }
+        let _ = set_blk_live(cp, "xnet:${cable_path(k, .Blue)}")
+        let _ = place_cable(mut w, cp, k, .Blue, 0u32)
+    }
+    // Routing connectors linking each Router <-> Wireless Router.
+    for dx in [7i32, 11i32] {
+        let cp: Pos3 = pos3(d, ox + dx, oy, oz + 2i32)
+        let _ = set_blk_live(cp, "xnet:connector_routing")
+        let _ = place_cable(mut w, cp, .Connector, .Routing, 0u32)
+    }
+    // Green network (x+13..x+14).
+    for dx in 13i32..=14i32 {
+        let cp: Pos3 = pos3(d, ox + dx, oy, oz + 2i32)
+        let _ = set_blk_live(cp, "xnet:connector_green")
+        let _ = place_cable(mut w, cp, .Connector, .Green, 0u32)
+    }
+
+    // Controllers, Routers, Wireless Routers + Antenna Base + Antenna Dish.
+    let _ = set_blk_live(p_ctrl_a, "xnet:controller[error=false,facing=south]")
+    let _ = place_controller(mut w, p_ctrl_a, FACE_SOUTH)
+    let _ = set_blk_live(p_ctrl_b, "xnet:controller[error=false,facing=south]")
+    let _ = place_controller(mut w, p_ctrl_b, FACE_SOUTH)
+    let _ = set_blk_live(p_rtr_a, "xnet:router[error=false,facing=south]")
+    let _ = place_router(mut w, p_rtr_a, FACE_SOUTH, owner)
+    let _ = set_blk_live(p_rtr_b, "xnet:router[error=false,facing=south]")
+    let _ = place_router(mut w, p_rtr_b, FACE_SOUTH, owner)
+
+    for wp in [p_wr_a, p_wr_b] {
+        let _ = set_blk_live(wp, "xnet:wireless_router[error=false,facing=south]")
+        let _ = place_wireless_router(mut w, wp, FACE_SOUTH, owner)
+        let _ = set_blk_live(pos3(d, wp.x, wp.y + 1i32, wp.z), "xnet:antenna_base")
+        let _ = set_blk_live(pos3(d, wp.x, wp.y + 2i32, wp.z), "xnet:antenna_dish[facing=south]")
+        if w.wr_by_pos.lookup(wp) is .Some(wi) {
+            w.wireless_routers[wi.to_u64()].public_access = true
+            w.wireless_routers[wi.to_u64()].energy = w.config.wireless_router_max_rf
+            w.wireless_routers[wi.to_u64()].tier = .TierInf
+            w.wireless_routers[wi.to_u64()].range = ANTENNA_RANGE_INF
+            w.wireless_routers[wi.to_u64()].error = false
+            w.wireless_routers[wi.to_u64()].counter = 1i32
+        }
+    }
+
+    rebuild_topology(mut w)
+
+    let .Some(ca_u) = w.ctrl_by_pos.lookup(p_ctrl_a) else { return false }
+    let .Some(cb_u) = w.ctrl_by_pos.lookup(p_ctrl_b) else { return false }
+    let ca: u64 = ca_u.to_u64()
+    let cb: u64 = cb_u.to_u64()
+    w.controllers[ca].energy = w.config.controller_max_rf
+    w.controllers[cb].energy = w.config.controller_max_rf
+
+    // Blue controller: ch0 = Sort ore (UP), ch1 = Feed fuel (NORTH), ch2 = Send goods (DOWN + non-ore).
+    let ch_ore: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_ore.name = "Sort ores"
+    w.controllers[ca].channels[0u64] = move ch_ore
+    let ch_fuel: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_fuel.name = "Feed fuel"
+    w.controllers[ca].channels[1u64] = move ch_fuel
+    let ch_send: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_send.name = "Send goods"
+    w.controllers[ca].channels[2u64] = move ch_send
+
+    let iron_f: [u64; 3] = [mc_hash("raw_iron"), mc_hash("iron_ore"), mc_hash("deepslate_iron_ore")]
+    let cop_f: [u64; 3] = [mc_hash("raw_copper"), mc_hash("copper_ore"), mc_hash("deepslate_copper_ore")]
+    let ores_f: [u64; 6] = [mc_hash("raw_iron"), mc_hash("iron_ore"), mc_hash("deepslate_iron_ore"), mc_hash("raw_copper"), mc_hash("copper_ore"), mc_hash("deepslate_copper_ore")]
+    let fuel_f: [u64; 2] = [mc_hash("coal"), mc_hash("charcoal")]
+    let all_in: [u64; 8] = [mc_hash("raw_iron"), mc_hash("iron_ore"), mc_hash("deepslate_iron_ore"), mc_hash("raw_copper"), mc_hash("copper_ore"), mc_hash("deepslate_copper_ore"), mc_hash("coal"), mc_hash("charcoal")]
+    let none_f: [u64; 0] = []
+
+    let c_in: Pos3 = pos3(d, ox + 2i32, oy, oz + 2i32)
+    let c_fi: Pos3 = pos3(d, ox + 3i32, oy, oz + 2i32)
+    let c_fc: Pos3 = pos3(d, ox + 4i32, oy, oz + 2i32)
+    let c_out: Pos3 = pos3(d, ox + 14i32, oy, oz + 2i32)
+
+    setup_item_ep(mut w, ca, 0u64, c_in, FACE_NORTH, FACE_NONE, .Ext, 0i32, 0i32, false, ores_f)
+    setup_item_ep(mut w, ca, 0u64, c_fi, FACE_SOUTH, FACE_UP, .Ins, 0i32, 0i32, false, iron_f)
+    setup_item_ep(mut w, ca, 0u64, c_fc, FACE_SOUTH, FACE_UP, .Ins, 0i32, 0i32, false, cop_f)
+
+    setup_item_ep(mut w, ca, 1u64, c_in, FACE_NORTH, FACE_NONE, .Ext, 0i32, 0i32, false, fuel_f)
+    setup_item_ep(mut w, ca, 1u64, c_fi, FACE_SOUTH, FACE_NORTH, .Ins, 0i32, 1i32, false, fuel_f)
+    setup_item_ep(mut w, ca, 1u64, c_fc, FACE_SOUTH, FACE_NORTH, .Ins, 0i32, 1i32, false, fuel_f)
+
+    setup_item_ep(mut w, ca, 2u64, c_fi, FACE_SOUTH, FACE_DOWN, .Ext, 0i32, 0i32, false, none_f)
+    setup_item_ep(mut w, ca, 2u64, c_fc, FACE_SOUTH, FACE_DOWN, .Ext, 0i32, 0i32, false, none_f)
+    setup_item_ep(mut w, ca, 2u64, c_in, FACE_NORTH, FACE_NONE, .Ext, 0i32, 0i32, true, all_in)
+
+    // Green controller: ch0 = Receive goods -> output chest.
+    let ch_recv: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_recv.name = "Receive goods"
+    w.controllers[cb].channels[0u64] = move ch_recv
+    setup_item_ep(mut w, cb, 0u64, c_out, FACE_NORTH, FACE_NONE, .Ins, 0i32, 0i32, false, none_f)
+
+    let tag_num: u64 = rng_next(mut w.rng_state) & 0xFFFFu64
+    let pub_name: str = "test-items-${tag_num}"
+    let _ = update_router_publish_name(mut w, p_rtr_a, p_ctrl_a, 2u8, pub_name)
+    let _ = update_router_publish_name(mut w, p_rtr_b, p_ctrl_b, 0u8, pub_name)
+
+    // Seed input chest (raw iron, raw copper, coal, diamonds).
+    let _ = marrow.WorldWrite.storage_transfer_ex(d, p_in.x, p_in.y, p_in.z, FACE_NONE, marrow.STORAGE_SLOT_ANY, mc_hash("raw_iron"), 0u32, 4i64, 0u16, false)
+    let _ = marrow.WorldWrite.storage_transfer_ex(d, p_in.x, p_in.y, p_in.z, FACE_NONE, marrow.STORAGE_SLOT_ANY, mc_hash("raw_copper"), 0u32, 4i64, 0u16, false)
+    let _ = marrow.WorldWrite.storage_transfer_ex(d, p_in.x, p_in.y, p_in.z, FACE_NONE, marrow.STORAGE_SLOT_ANY, mc_hash("coal"), 0u32, 2i64, 0u16, false)
+    let _ = marrow.WorldWrite.storage_transfer_ex(d, p_in.x, p_in.y, p_in.z, FACE_NONE, marrow.STORAGE_SLOT_ANY, mc_hash("diamond"), 0u32, 3i64, 0u16, false)
+
+    w.dirty = true
+    w.rev += 1u64
+    msgs.push("Created XNet test setup. Input chest at ${p_in.x}, ${p_in.y}, ${p_in.z} and output chest at ${p_out.x}, ${p_out.y}, ${p_out.z} (channel ${pub_name}).")
+    true
+}
+
+/// Executes a parsed `marrow.CommandEvent` if it targets `/xnet`.
+pub fn execute_xnet_command(
+    mut w: XNetWorld,
+    cmd: marrow.CommandEvent,
+) -> CmdOutcome needs { marrow.WorldRead, marrow.WorldWrite } {
+    let empty_out: CmdOutcome = CmdOutcome { handled: false, open_config: false, resync_world: false, messages: Vec.new<str>() }
+    let trimmed: str = cmd.text.trim()
+    let body: str = if trimmed.starts_with("/") {
+        let raw: [u8] = trimmed
+        std.text.from_utf8_slice(raw[1u64..raw.len()]) ?? ""
+    } else {
+        trimmed
+    }
+    let toks: Vec<str> = split_ws(body)
+    if toks.is_empty() || toks[0u64] != "xnet" { return empty_out }
+
+    let msgs: Vec<str> = Vec.new<str>()
+    if toks.len() < 2u64 {
+        msgs.push("Usage: /xnet <config|check|rebuild|dump|testsetup [x y z]>")
+        return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+    }
+    let sub: str = ascii_lower(toks[1u64])
+    if sub == "config" {
+        if cmd.sender_id == 0u32 {
+            msgs.push("The XNet config screen can only be opened by a player.")
+            return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+        }
+        return CmdOutcome { handled: true, open_config: true, resync_world: false, messages: move msgs }
+    }
+
+    // All remaining subcommands require operator permission level >= 2.
+    if cmd.perm_level < 2u8 {
+        msgs.push("You do not have permission to run /xnet ${sub} (requires level 2).")
+        return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+    }
+
+    if sub == "check" {
+        let (_issues, summary) = check_network_report(mut w)
+        msgs.push(move summary)
+        return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+    }
+    if sub == "rebuild" {
+        XNetWorld.rebuild_indices(mut w)
+        rebuild_topology(mut w)
+        w.wireless_version += 1u64
+        w.rev += 1u64
+        w.dirty = true
+        msgs.push("XNet rebuilt: ${w.graph.blob_ids.len()} blobs, ${w.cables.len()} cables, ${w.controllers.len()} controllers (v${w.graph.version}).")
+        return CmdOutcome { handled: true, open_config: false, resync_world: true, messages: move msgs }
+    }
+    if sub == "dump" {
+        let lines: Vec<str> = dump_network_report(mut w)
+        return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move lines }
+    }
+    if sub == "testsetup" {
+        let dim: i32 = if cmd.sender_id != 0u32 { marrow.WorldRead.player_dim(cmd.sender_id) } else { 0i32 }
+        let base_p: Pos3 = if cmd.sender_id != 0u32 {
+            let pp: marrow.Vec3d = marrow.WorldRead.player_pos(cmd.sender_id)
+            pos3(dim, std.f64.floor(pp.x).to_i32(), std.f64.floor(pp.y).to_i32(), std.f64.floor(pp.z).to_i32())
+        } else {
+            pos3(0i32, 0i32, 64i32, 0i32)
+        }
+        let origin: Pos3 = if toks.len() >= 5u64 {
+            let .Some(x) = parse_coord(toks[2u64], base_p.x) else {
+                msgs.push("Invalid X coordinate.")
+                return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+            }
+            let .Some(y) = parse_coord(toks[3u64], base_p.y) else {
+                msgs.push("Invalid Y coordinate.")
+                return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+            }
+            let .Some(z) = parse_coord(toks[4u64], base_p.z) else {
+                msgs.push("Invalid Z coordinate.")
+                return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+            }
+            pos3(dim, x, y, z)
+        } else if cmd.sender_id != 0u32 {
+            base_p
+        } else {
+            msgs.push("Usage from console: /xnet testsetup <x> <y> <z>")
+            return CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+        }
+        let owner: Uuid128 = if cmd.sender_id != 0u32 {
+            match marrow.WorldRead.player_uuid(cmd.sender_id) {
+                .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+                .None => Uuid128.zero(),
+            }
+        } else { Uuid128.zero() }
+        let ok: bool = run_testsetup(mut w, origin, owner, mut msgs)
+        return CmdOutcome { handled: true, open_config: false, resync_world: ok, messages: move msgs }
+    }
+
+    msgs.push("Unknown /xnet subcommand: ${sub}")
+    CmdOutcome { handled: true, open_config: false, resync_world: false, messages: move msgs }
+}

@@ -1,0 +1,22 @@
+{
+  "replace": false,
+  "values": [
+    "xnet:redstone_proxy",
+    "xnet:redstone_proxy_upd",
+    "xnet:netcable_blue",
+    "xnet:netcable_red",
+    "xnet:netcable_yellow",
+    "xnet:netcable_green",
+    "xnet:netcable_routing",
+    "xnet:connector_blue",
+    "xnet:connector_red",
+    "xnet:connector_yellow",
+    "xnet:connector_green",
+    "xnet:connector_routing",
+    "xnet:advanced_connector_blue",
+    "xnet:advanced_connector_red",
+    "xnet:advanced_connector_yellow",
+    "xnet:advanced_connector_green",
+    "xnet:advanced_connector_routing"
+  ]
+}

@@ -1,0 +1,381 @@
+namespace xnet
+
+// Declarative MCNT content registration for all 25 XNet blocks, 27 items,
+// 1 creative tab (`xnet:xnet`), 7 MBSP custom block-state properties,
+// `BlockSound.Metal`, `MBLX_NEIGHBOR_EVENT`, and `MSH2` per-state voxel shapes.
+
+priv const MAP_COLOR_METAL: u32 = 0xA7A7A7u32
+priv const MAP_COLOR_BLUE: u32 = 0x334CB2u32
+priv const MAP_COLOR_RED: u32 = 0x993333u32
+priv const MAP_COLOR_YELLOW: u32 = 0xE5E533u32
+priv const MAP_COLOR_GREEN: u32 = 0x667F33u32
+priv const MAP_COLOR_GRAY: u32 = 0x4C4C4Cu32
+
+/// Total registered XNet blocks (24 upstream-mapped + 1 standalone `machine_frame`).
+pub const BLOCK_COUNT: u32 = 25u32
+/// Total registered XNet items (25 block-items + `connector_upgrade` + `filter_module`).
+pub const ITEM_COUNT: u32 = 27u32
+/// Total custom `TBL_STATE_PROP` definitions (`down,up,north,south,west,east,error`).
+pub const STATE_PROP_COUNT: u32 = 7u32
+
+priv fn color_map_rgb(c: CableColor) -> u32 {
+    match c {
+        .Blue => MAP_COLOR_BLUE,
+        .Red => MAP_COLOR_RED,
+        .Yellow => MAP_COLOR_YELLOW,
+        .Green => MAP_COLOR_GREEN,
+        .Routing => MAP_COLOR_GRAY,
+    }
+}
+
+priv fn make_block_def(
+    hardness: f32,
+    min_tier: u8,
+    render_layer: u8,
+    flags: u32,
+    state_bits: u16,
+    map_color: u32,
+) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: hardness,
+        blast_res: hardness,
+        light_level: 0u8,
+        min_tool_tier: min_tier,
+        tool_kind_mask: content.TOOL_PICKAXE,
+        render_layer: render_layer,
+        flags: flags,
+        state_bits: state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn make_item_def(max_stack: u16, category: u8, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 0.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: flags,
+        block_id: 0u32,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn add_block_with_item(
+    mut b: content.ContentPackBuilder,
+    path: str,
+    def: content.BlockDef,
+    item_flags: u32,
+    neighbor_event: bool,
+) {
+    b.add_block(RES_NS, path, def)
+    let _s: bool = b.set_block_sound(RES_NS, path, .Metal)
+    if neighbor_event {
+        let ex: content.BlockExtras = content.block_extras_default()
+        ex.flags = content.MBLX_NEIGHBOR_EVENT
+        let _e: bool = b.set_block_extras(RES_NS, path, ex)
+    }
+    let idef: content.ItemDef = make_item_def(64u16, content.ITEM_BLOCK_ITEM, item_flags)
+    b.add_item_in_tab(RES_NS, path, idef, RES_NS, TAB_PATH)
+}
+
+priv fn add_conn_prop(mut b: content.ContentPackBuilder, name: str) -> u64 {
+    b.add_state_prop(RES_NS, name, "none,cable,block", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_ENUM,
+        bit_width: 2u8,
+        value_count: 3u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    })
+    content.id_hash(RES_NS, name)
+}
+
+priv fn add_bool_prop(mut b: content.ContentPackBuilder, name: str, def_val: u16) -> u64 {
+    b.add_state_prop(RES_NS, name, "", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: def_val,
+    })
+    content.id_hash(RES_NS, name)
+}
+
+// Quarter-pixel coordinates (64 = 1.0 block) matching upstream GenericCableBlock:
+// core 0.4..0.6 -> 26..38, plate thickness 0.1 -> 6, plate width 0.2..0.8 -> 13..51.
+priv fn qbox(x0: i16, y0: i16, z0: i16, x1: i16, y1: i16, z1: i16) -> content.QuarterBox {
+    content.QuarterBox { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }
+}
+
+priv fn cable_arm_qbox(face: u8) -> content.QuarterBox {
+    match face {
+        0u8 => qbox(26i16, 0i16, 26i16, 38i16, 26i16, 38i16),
+        1u8 => qbox(26i16, 38i16, 26i16, 38i16, 64i16, 38i16),
+        2u8 => qbox(26i16, 26i16, 0i16, 38i16, 38i16, 26i16),
+        3u8 => qbox(26i16, 26i16, 38i16, 38i16, 38i16, 64i16),
+        4u8 => qbox(0i16, 26i16, 26i16, 26i16, 38i16, 38i16),
+        _ => qbox(38i16, 26i16, 26i16, 64i16, 38i16, 38i16),
+    }
+}
+
+priv fn conn_plate_qbox(face: u8) -> content.QuarterBox {
+    match face {
+        0u8 => qbox(13i16, 0i16, 13i16, 51i16, 6i16, 51i16),
+        1u8 => qbox(13i16, 58i16, 13i16, 51i16, 64i16, 51i16),
+        2u8 => qbox(13i16, 13i16, 0i16, 51i16, 51i16, 6i16),
+        3u8 => qbox(13i16, 13i16, 58i16, 51i16, 51i16, 64i16),
+        4u8 => qbox(0i16, 13i16, 13i16, 6i16, 51i16, 51i16),
+        _ => qbox(58i16, 13i16, 13i16, 64i16, 51i16, 51i16),
+    }
+}
+
+/// Computes the `MarrowBlock.stateKeyFor` 12-bit key for 6 `none|cable|block` `MBSP` props
+/// linked in order `[down, up, north, south, west, east]` (`STATE_WATERLOGGED` excluded).
+@budget(max_heap_allocs: 0)
+pub fn cable_msh2_state_key(sides: [u8; 6]) -> u16 {
+    let key: u16 = 0u16
+    for f in 0u64..6u64 {
+        let v: u16 = (sides[f] & 3u8).to_u16()
+        key = key | (v << (f * 2u64).to_u16())
+    }
+    key
+}
+
+/// Registers the 64 `{none, cable}^6` `MSH2` outline shapes (collision inherits outline in `MarrowBlock`).
+priv fn add_netcable_shapes(mut b: content.ContentPackBuilder, path: str) {
+    let core: content.QuarterBox = qbox(26i16, 26i16, 26i16, 38i16, 38i16, 38i16)
+    let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(7u64)
+    for mask in 0u16..64u16 {
+        boxes.clear()
+        boxes.push(core)
+        let sk: u16 = 0u16
+        for f in 0u8..6u8 {
+            if (mask & (1u16 << f.to_u16())) != 0u16 {
+                boxes.push(cable_arm_qbox(f))
+                sk = sk | (1u16 << (f.to_u16() * 2u16))
+            }
+        }
+        let _ = b.set_block_shape_msh2(RES_NS, path, sk, boxes.view_of())
+        if mask == 0u16 {
+            let _ = b.set_block_shape_msh2(RES_NS, path, content.MSH2_STATE_DEFAULT, boxes.view_of())
+        }
+    }
+}
+
+/// Registers all `3^6 = 729` `{none, cable, block}^6` `MSH2` outline shapes for a connector block.
+/// Max `state_key` is `0b10_10_10_10_10_10 = 2730 <= MSH2_MAX_STATE_KEY (4095)`.
+priv fn add_connector_shapes(mut b: content.ContentPackBuilder, path: str) {
+    let core: content.QuarterBox = qbox(26i16, 26i16, 26i16, 38i16, 38i16, 38i16)
+    let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(13u64)
+    for idx in 0u16..729u16 {
+        boxes.clear()
+        boxes.push(core)
+        let rem: u16 = idx
+        let sk: u16 = 0u16
+        for f in 0u8..6u8 {
+            let v: u16 = rem % 3u16
+            rem = rem / 3u16
+            if v == 1u16 {
+                boxes.push(cable_arm_qbox(f))
+            } else if v == 2u16 {
+                boxes.push(cable_arm_qbox(f))
+                boxes.push(conn_plate_qbox(f))
+            }
+            sk = sk | (v << (f.to_u16() * 2u16))
+        }
+        let _ = b.set_block_shape_msh2(RES_NS, path, sk, boxes.view_of())
+        if idx == 0u16 {
+            let _ = b.set_block_shape_msh2(RES_NS, path, content.MSH2_STATE_DEFAULT, boxes.view_of())
+        }
+    }
+}
+
+priv fn add_antenna_shapes(mut b: content.ContentPackBuilder) {
+    // antenna_base: base plate + tapered collar + mast
+    let base_boxes: [content.QuarterBox; 3] = [
+        qbox(16i16, 0i16, 16i16, 48i16, 7i16, 48i16),
+        qbox(22i16, 7i16, 22i16, 42i16, 13i16, 42i16),
+        qbox(28i16, 13i16, 28i16, 36i16, 64i16, 36i16),
+    ]
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA_BASE, content.MSH2_STATE_DEFAULT, base_boxes)
+
+    // antenna: mast + crossbar span (rotates with horizontal facing)
+    let ant_ns: [content.QuarterBox; 2] = [
+        qbox(28i16, 0i16, 28i16, 36i16, 64i16, 36i16),
+        qbox(0i16, 29i16, 29i16, 64i16, 58i16, 35i16),
+    ]
+    let ant_ew: [content.QuarterBox; 2] = [
+        qbox(28i16, 0i16, 28i16, 36i16, 64i16, 36i16),
+        qbox(29i16, 29i16, 0i16, 35i16, 58i16, 64i16),
+    ]
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA, content.MSH2_STATE_DEFAULT, ant_ns)
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA, FACE_NORTH.to_u16(), ant_ns)
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA, FACE_SOUTH.to_u16(), ant_ns)
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA, FACE_WEST.to_u16(), ant_ew)
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA, FACE_EAST.to_u16(), ant_ew)
+
+    // antenna_dish: compact mast + slightly inset dish hull (non-occluding)
+    let dish_box: [content.QuarterBox; 2] = [
+        qbox(28i16, 0i16, 28i16, 36i16, 48i16, 36i16),
+        qbox(2i16, 8i16, 2i16, 62i16, 62i16, 62i16),
+    ]
+    let _ = b.set_block_shape_msh2(RES_NS, BLK_ANTENNA_DISH, content.MSH2_STATE_DEFAULT, dish_box)
+}
+
+/// Registers all XNet blocks, items, creative tab, `MBSP` state properties, sounds, extras, and `MSH2` shapes.
+///
+/// Automatically harvested by `marrow fuse --compile`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        title_off: 0u32,
+        title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+        sort_order: 0u16,
+        flags: 0u16,
+    }
+    pack.add_creative_tab_with_icon(RES_NS, TAB_PATH, TAB_TITLE_KEY, tab_def, RES_NS, BLK_CONTROLLER)
+
+    // 7 MBSP custom state properties.
+    let p_down: u64 = add_conn_prop(mut pack, "down")
+    let p_up: u64 = add_conn_prop(mut pack, "up")
+    let p_north: u64 = add_conn_prop(mut pack, "north")
+    let p_south: u64 = add_conn_prop(mut pack, "south")
+    let p_west: u64 = add_conn_prop(mut pack, "west")
+    let p_east: u64 = add_conn_prop(mut pack, "east")
+    let pipe_props: [u64; 6] = [p_down, p_up, p_north, p_south, p_west, p_east]
+
+    let p_error: u64 = add_bool_prop(mut pack, "error", 0u16)
+    let err_props: [u64; 1] = [p_error]
+
+    // Tool tiers: 1 = stone, 2 = iron (matching upstream needs_stone_tool / needs_iron_tool tags).
+    let machine_flags: u32 = content.BLK_OPAQUE | content.BLK_REQUIRES_TOOL
+    add_block_with_item(mut pack, BLK_CONTROLLER,
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        0u32, true)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CONTROLLER, err_props)
+
+    add_block_with_item(mut pack, BLK_ROUTER,
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        0u32, true)
+    let _ = pack.set_block_state_props(RES_NS, BLK_ROUTER, err_props)
+
+    add_block_with_item(mut pack, BLK_WIRELESS_ROUTER,
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, content.STATE_FACING_6, MAP_COLOR_METAL),
+        0u32, true)
+    let _ = pack.set_block_state_props(RES_NS, BLK_WIRELESS_ROUTER, err_props)
+
+    // Antennas (non-occluding cutout, iron pickaxe).
+    let ant_flags: u32 = content.BLK_SUB_BOX_SHAPE | content.BLK_REQUIRES_TOOL | content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT
+    add_block_with_item(mut pack, BLK_ANTENNA_BASE,
+        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, 0u16, MAP_COLOR_METAL),
+        0u32, false)
+    add_block_with_item(mut pack, BLK_ANTENNA,
+        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
+        0u32, false)
+    add_block_with_item(mut pack, BLK_ANTENNA_DISH,
+        make_block_def(2.0f32, 2u8, content.RENDER_CUTOUT, ant_flags, content.STATE_FACING, MAP_COLOR_METAL),
+        0u32, false)
+    add_antenna_shapes(mut pack)
+
+    // Redstone proxies (solid redstone-conducting full cubes, stone pickaxe).
+    let proxy_flags: u32 = content.BLK_OPAQUE
+    add_block_with_item(mut pack, BLK_REDSTONE_PROXY,
+        make_block_def(2.0f32, 1u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
+        0u32, false)
+    add_block_with_item(mut pack, BLK_REDSTONE_PROXY_UPD,
+        make_block_def(2.0f32, 1u8, content.RENDER_SOLID, proxy_flags, 0u16, MAP_COLOR_METAL),
+        0u32, true)
+
+    // Facade (full-cube, non-occluding so glass/cutout mimics never X-ray neighbors;
+    // item intercepts useOn on any block to copy mimic or apply to a cable/connector).
+    let facade_blk_flags: u32 = content.BLK_EMITS_REDSTONE | content.BLK_NO_REDSTONE_CONDUCT
+    let facade_itm_flags: u32 = content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT | content.ITEM_USE_FIRST | content.ITEM_STACKABLE_META
+    add_block_with_item(mut pack, BLK_FACADE,
+        make_block_def(1.0f32, 2u8, content.RENDER_CUTOUT, facade_blk_flags, 0u16, MAP_COLOR_METAL),
+        facade_itm_flags, true)
+
+    // Standalone Machine Frame (MIT RFToolsBase compatibility).
+    add_block_with_item(mut pack, BLK_MACHINE_FRAME,
+        make_block_def(2.0f32, 2u8, content.RENDER_SOLID, machine_flags, 0u16, MAP_COLOR_METAL),
+        0u32, false)
+
+    // 5 Network Cables, 5 Connectors, 5 Advanced Connectors.
+    let cols: [CableColor; 5] = [.Blue, .Red, .Yellow, .Green, .Routing]
+    let cable_flags: u32 = content.BLK_SUB_BOX_SHAPE | content.BLK_WATERLOGGABLE | content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT
+    let conn_flags: u32 = cable_flags | content.BLK_EMITS_REDSTONE
+
+    for ci in 0u64..5u64 {
+        let col: CableColor = cols[ci]
+        let mc: u32 = color_map_rgb(col)
+        let cp: str = cable_path(.Cable, col)
+        add_block_with_item(mut pack, cp,
+            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, cable_flags, content.STATE_WATERLOGGED, mc),
+            0u32, true)
+        let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
+        add_netcable_shapes(mut pack, cp)
+    }
+    for ci in 0u64..5u64 {
+        let col: CableColor = cols[ci]
+        let mc: u32 = color_map_rgb(col)
+        let cp: str = cable_path(.Connector, col)
+        add_block_with_item(mut pack, cp,
+            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
+            content.ITEM_STACKABLE_META, true)
+        let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
+        add_connector_shapes(mut pack, cp)
+    }
+    for ci in 0u64..5u64 {
+        let col: CableColor = cols[ci]
+        let mc: u32 = color_map_rgb(col)
+        let cp: str = cable_path(.AdvancedConnector, col)
+        add_block_with_item(mut pack, cp,
+            make_block_def(1.0f32, 1u8, content.RENDER_CUTOUT, conn_flags, content.STATE_WATERLOGGED, mc),
+            content.ITEM_STACKABLE_META, true)
+        let _ = pack.set_block_state_props(RES_NS, cp, pipe_props)
+        add_connector_shapes(mut pack, cp)
+    }
+
+    // 2 standalone items.
+    pack.add_item_in_tab(RES_NS, ITM_CONNECTOR_UPGRADE,
+        make_item_def(64u16, content.ITEM_UPGRADE,
+            content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT | content.ITEM_USE_FIRST),
+        RES_NS, TAB_PATH)
+    pack.add_item_in_tab(RES_NS, ITM_FILTER_MODULE,
+        make_item_def(1u16, content.ITEM_PLAIN,
+            content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_CLIENT),
+        RES_NS, TAB_PATH)
+}

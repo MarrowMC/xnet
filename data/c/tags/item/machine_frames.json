@@ -1,0 +1,14 @@
+{
+  "replace": false,
+  "values": [
+    "xnet:machine_frame",
+    {
+      "id": "rftoolsbase:machine_frame",
+      "required": false
+    },
+    {
+      "id": "rftoolsbuilder:machine_frame",
+      "required": false
+    }
+  ]
+}

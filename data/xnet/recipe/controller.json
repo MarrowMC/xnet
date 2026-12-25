@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:comparator",
+    "F": "#c:machine_frames",
+    "I": "minecraft:repeater",
+    "g": "#c:ingots/gold",
+    "i": "#c:ingots/iron",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "ICI",
+    "rFr",
+    "igi"
+  ],
+  "result": {
+    "id": "xnet:controller"
+  }
+}

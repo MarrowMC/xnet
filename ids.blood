@@ -1,0 +1,1442 @@
+namespace xnet
+
+// Canonical identifiers, enums, coordinates, item stacks, and formatting helpers for XNet.
+
+/// Canonical Marrow mod ID and Blood package name.
+pub const MOD_ID: str = "xnet"
+
+/// Canonical Minecraft resource namespace (matches upstream `XNet.MODID`).
+pub const RES_NS: str = "xnet"
+
+/// Creative tab path (`xnet:xnet`).
+pub const TAB_PATH: str = "xnet"
+
+/// Creative tab translation key.
+pub const TAB_TITLE_KEY: str = "itemGroup.xnet"
+
+/// Transient runtime config key reporting the active screen ID (never persisted).
+pub const CFG_ACTIVE_SCREEN: str = "xnet.__active_screen"
+
+/// World save blob key identifier (`xxh64("xnet:world_v1", 0)`).
+pub const SAVE_KEY_NAME: str = "xnet:world_v1"
+
+/// Client-to-server mod network channel.
+pub const CHAN_C2S: str = "xnet:c2s"
+
+/// Server-to-client mod network channel.
+pub const CHAN_S2C: str = "xnet:s2c"
+
+/// Host config key holding lowercase hex of the `VCAT` v1 catalog.
+pub const CFG_VCAT_HEX: str = "ui.vanilla_catalog_vcat_hex"
+
+/// Screen ID: no screen open.
+pub const SCREEN_NONE: u16 = 0u16
+/// Screen ID: Controller (8-channel matrix + editors + 4 filter slots + player inv).
+pub const SCREEN_CONTROLLER: u16 = 0x5801u16
+/// Screen ID: Router (local/remote published channels).
+pub const SCREEN_ROUTER: u16 = 0x5802u16
+/// Screen ID: Wireless Router (public/private toggle, RF bar, antenna tier/range).
+pub const SCREEN_WIRELESS_ROUTER: u16 = 0x5803u16
+/// Screen ID: Connector / Advanced Connector (name + 6-direction enable toggles).
+pub const SCREEN_CONNECTOR: u16 = 0x5804u16
+/// Screen ID: Filter Module (30 ghost slots + tags + BL/Dmg/NBT/Mod toggles).
+pub const SCREEN_FILTER_MODULE: u16 = 0x5805u16
+/// Screen ID: XNet Config screen (local screen, opened via Mod Menu or `/xnet config`).
+pub const SCREEN_CONFIG: u16 = 0x5806u16
+
+/// Down face (`-Y`), matching Minecraft `Direction.get3DDataValue()`.
+pub const FACE_DOWN: u8 = 0u8
+/// Up face (`+Y`).
+pub const FACE_UP: u8 = 1u8
+/// North face (`-Z`).
+pub const FACE_NORTH: u8 = 2u8
+/// South face (`+Z`).
+pub const FACE_SOUTH: u8 = 3u8
+/// West face (`-X`).
+pub const FACE_WEST: u8 = 4u8
+/// East face (`+X`).
+pub const FACE_EAST: u8 = 5u8
+/// Unsided face sentinel matching `PortMirrorContainer.FACE_NONE`.
+pub const FACE_NONE: u8 = 255u8
+
+/// Invalid/poisoned `meta_id` sentinel matching `ComponentInternBridge.META_ID_INVALID`.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// `EventContext.flags` bit 0: player is sneaking.
+pub const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+/// `EventContext.flags` bit 1: offhand interaction.
+pub const EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
+/// `EventContext.flags` bit 2: player is in creative mode.
+pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+/// `EventContext.flags` bit 3: committed/passive block removal.
+pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
+
+/// Number of player inventory slots mirrored (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u64 = 41u64
+/// Player offhand slot index.
+pub const PLAYER_OFFHAND_SLOT: u16 = 40u16
+/// Sentinel slot meaning no slot is locked.
+pub const NO_SLOT: u16 = 0xFFFFu16
+
+/// Maximum channels per Controller (upstream `ChannelInfo.MAX_CHANNELS = 8`).
+pub const MAX_CHANNELS: u64 = 8u64
+/// Number of indexed Filter Module slots per Controller (`TileEntityController.FILTER_SLOTS = 4`).
+pub const CTRL_FILTER_SLOTS: u64 = 4u64
+/// Number of ghost filter slots on an Item connector (`ItemConnectorSettings.FILTER_SIZE = 18`).
+pub const ITEM_FILTER_SIZE: u64 = 18u64
+/// Number of sensors on a Logic connector (`LogicConnectorSettings.SENSORS = 4`).
+pub const LOGIC_SENSORS: u64 = 4u64
+/// Number of ghost filter slots inside a standalone `xnet:filter_module` (6x5 = 30).
+pub const FILTER_MODULE_SLOTS: u64 = 30u64
+/// Maximum tags stored inside one `xnet:filter_module`.
+pub const FILTER_MODULE_MAX_TAGS: u64 = 32u64
+/// Maximum UTF-8 bytes of a channel name, published name, or connector name.
+pub const MAX_NAME_BYTES: u64 = 64u64
+/// Maximum UTF-8 bytes of a tag or block identifier.
+pub const MAX_ID_BYTES: u64 = 128u64
+/// Maximum UTF-8 bytes of a mimicked `BlockState` string.
+pub const MAX_MIMIC_BYTES: u64 = 256u64
+/// Maximum UTF-8 bytes of a search bar query.
+pub const MAX_SEARCH_BYTES: u64 = 64u64
+/// Maximum UTF-8 bytes of a single copy/paste JSON payload over `xnet:c2s`.
+pub const MAX_PASTE_JSON_BYTES: u64 = 49_152u64
+/// Maximum total cable/connector nodes in one world (defensive cap).
+pub const MAX_CABLE_NODES: u64 = 65_536u64
+/// Maximum total controllers, routers, or wireless routers in one world.
+pub const MAX_MACHINE_NODES: u64 = 8_192u64
+/// Maximum configured connector entries per single channel.
+pub const MAX_CONNS_PER_CHANNEL: u64 = 1_024u64
+/// Maximum published channel mappings per Router.
+pub const MAX_ROUTER_MAPPINGS: u64 = 256u64
+/// Maximum active wireless channel transmissions in one world.
+pub const MAX_WIRELESS_ENTRIES: u64 = 4_096u64
+/// Maximum bytes of an `XNSV` v1 world save blob (`16 MiB`).
+pub const SAVE_MAX_BYTES: u64 = 16_777_216u64
+/// Maximum bytes of a `VCAT` snapshot (`8 MiB`).
+pub const MAX_VCAT_BYTES: u64 = 8_388_608u64
+/// Wireless channel expiry age in ticks (upstream `XNetWirelessChannels.tick`: `age > 40`).
+pub const WIRELESS_MAX_AGE: i32 = 40i32
+/// Wireless router tick & expiry cadence in ticks (upstream `AMOUNT = 10`).
+pub const WIRELESS_TICK_INTERVAL: i32 = 10i32
+/// Double-click block highlight duration in client ticks (upstream `5` seconds = `100` ticks).
+pub const HIGHLIGHT_TICKS: u64 = 100u64
+/// Reach distance squared for server-side GUI validation (`8.0^2 = 64.0`).
+pub const GUI_REACH_SQ: f64 = 64.0f64
+/// Canonical `PortBus` energy resource hash (`xxh64("marrow:fe", 0)`).
+pub const ENERGY_RESOURCE_ID: str = "marrow:fe"
+/// Sentinel `i32` for "unset" optional integer fields (count, rate, minmax, extract_amount).
+pub const OPT_NONE_I32: i32 = -2_147_483_647i32
+/// Pending player-slot echo guard TTL in ticks.
+pub const PENDING_SLOT_TTL_TICKS: u64 = 6u64
+/// Sentinel value for infinite antenna range (Antenna Dish).
+pub const ANTENNA_RANGE_INF: i64 = 2_147_483_647i64
+
+/// Block path constants.
+pub const BLK_CONTROLLER: str = "controller"
+/// Block path: Router.
+pub const BLK_ROUTER: str = "router"
+/// Block path: Wireless Router.
+pub const BLK_WIRELESS_ROUTER: str = "wireless_router"
+/// Block path: Antenna Base.
+pub const BLK_ANTENNA_BASE: str = "antenna_base"
+/// Block path: Antenna.
+pub const BLK_ANTENNA: str = "antenna"
+/// Block path: Antenna Dish.
+pub const BLK_ANTENNA_DISH: str = "antenna_dish"
+/// Block path: Redstone Proxy (no extra block update).
+pub const BLK_REDSTONE_PROXY: str = "redstone_proxy"
+/// Block path: Redstone Proxy (update).
+pub const BLK_REDSTONE_PROXY_UPD: str = "redstone_proxy_upd"
+/// Block path: Facade.
+pub const BLK_FACADE: str = "facade"
+/// Block path: standalone Machine Frame (MIT RFToolsBase compatibility).
+pub const BLK_MACHINE_FRAME: str = "machine_frame"
+/// Item path: Connector Upgrade Kit.
+pub const ITM_CONNECTOR_UPGRADE: str = "connector_upgrade"
+/// Item path: standalone Filter Module (MIT RFToolsBase compatibility).
+pub const ITM_FILTER_MODULE: str = "filter_module"
+
+/// Clamps an `i64` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `i32` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Computes `xxh64("xnet:<path>", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn xn_hash(path: str) -> u64 {
+    content.id_hash(RES_NS, path)
+}
+
+/// Computes `xxh64("minecraft:<path>", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn mc_hash(path: str) -> u64 {
+    content.id_hash("minecraft", path)
+}
+
+/// Computes the canonical `PortBus` energy resource hash.
+@budget(max_heap_allocs: 0)
+pub fn energy_res_hash() -> u64 {
+    std.hash.xxh64(ENERGY_RESOURCE_ID, 0u64)
+}
+
+/// Returns the opposite of a 6-way face (`0..=5`); returns `FACE_NONE` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(f: u8) -> u8 {
+    match f {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => FACE_NONE,
+    }
+}
+
+/// Returns the lowercase Minecraft name of a 6-way face.
+@budget(max_heap_allocs: 0)
+pub fn face_name(f: u8) -> str {
+    match f {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        5u8 => "east",
+        _ => "north",
+    }
+}
+
+/// Returns the uppercase Minecraft name of a 6-way face (for upstream JSON compatibility).
+@budget(max_heap_allocs: 0)
+pub fn face_name_upper(f: u8) -> str {
+    match f {
+        0u8 => "DOWN",
+        1u8 => "UP",
+        2u8 => "NORTH",
+        3u8 => "SOUTH",
+        4u8 => "WEST",
+        5u8 => "EAST",
+        _ => "NORTH",
+    }
+}
+
+/// Returns the single-letter label (`D/U/N/S/W/E`) of a 6-way face.
+@budget(max_heap_allocs: 0)
+pub fn face_letter(f: u8) -> str {
+    match f {
+        0u8 => "D",
+        1u8 => "U",
+        2u8 => "N",
+        3u8 => "S",
+        4u8 => "W",
+        5u8 => "E",
+        _ => "?",
+    }
+}
+
+/// Parses a case-insensitive Minecraft direction name into `0..=5`.
+pub fn face_from_name(s: str) -> Option<u8> {
+    let l: str = ascii_lower(s.trim())
+    if l == "down" { .Some(FACE_DOWN) }
+    else if l == "up" { .Some(FACE_UP) }
+    else if l == "north" { .Some(FACE_NORTH) }
+    else if l == "south" { .Some(FACE_SOUTH) }
+    else if l == "west" { .Some(FACE_WEST) }
+    else if l == "east" { .Some(FACE_EAST) }
+    else { .None }
+}
+
+/// Five XNet cable colors matching upstream `CableColor` ordinal order (`0..=4`).
+@derive(Copy, Eq, Hash)
+pub enum CableColor {
+    /// Blue network cable (`cable0`).
+    Blue
+    /// Red network cable (`cable1`).
+    Red
+    /// Yellow network cable (`cable2`).
+    Yellow
+    /// Green network cable (`cable3`).
+    Green
+    /// Routing network cable (`cable4`, links Routers and Wireless Routers).
+    Routing
+}
+
+/// Returns the ordinal `0..=4` of `c`.
+@budget(max_heap_allocs: 0)
+pub fn CableColor.to_u8(c: CableColor) -> u8 {
+    match c {
+        .Blue => 0u8,
+        .Red => 1u8,
+        .Yellow => 2u8,
+        .Green => 3u8,
+        .Routing => 4u8,
+    }
+}
+
+/// Decodes a `CableColor` from `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn CableColor.from_u8(v: u8) -> Option<CableColor> {
+    match v {
+        0u8 => .Some(.Blue),
+        1u8 => .Some(.Red),
+        2u8 => .Some(.Yellow),
+        3u8 => .Some(.Green),
+        4u8 => .Some(.Routing),
+        _ => .None,
+    }
+}
+
+/// Returns the lowercase serialized name of `c`.
+@budget(max_heap_allocs: 0)
+pub fn CableColor.name(c: CableColor) -> str {
+    match c {
+        .Blue => "blue",
+        .Red => "red",
+        .Yellow => "yellow",
+        .Green => "green",
+        .Routing => "routing",
+    }
+}
+
+/// Returns the `CableWorldRenderer` wireframe RGBA color (matching upstream alpha `0.5`).
+@budget(max_heap_allocs: 0)
+pub fn CableColor.xray_rgba(c: CableColor) -> u32 {
+    match c {
+        .Blue => 0x6666_FF99u32,
+        .Red => 0xFF66_6699u32,
+        .Yellow => 0xFFFF_6699u32,
+        .Green => 0x66FF_6699u32,
+        .Routing => 0xB3B3_B399u32,
+    }
+}
+
+/// Per-face cable connection state matching upstream `ConnectorType`.
+@derive(Copy, Eq)
+pub enum ConnType {
+    /// No connection on this face (`0`).
+    None
+    /// Connected to a same-color cable or connector (`1`).
+    Cable
+    /// Connected to an adjacent machine, container, proxy, controller, or router (`2`).
+    Block
+}
+
+/// Returns the ordinal `0..=2` of `t`.
+@budget(max_heap_allocs: 0)
+pub fn ConnType.to_u8(t: ConnType) -> u8 {
+    match t {
+        .None => 0u8,
+        .Cable => 1u8,
+        .Block => 2u8,
+    }
+}
+
+/// Decodes a `ConnType` from `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn ConnType.from_u8(v: u8) -> ConnType {
+    match v {
+        1u8 => .Cable,
+        2u8 => .Block,
+        _ => .None,
+    }
+}
+
+/// Returns the `MBSP` serialized enum token for `t`.
+@budget(max_heap_allocs: 0)
+pub fn ConnType.name(t: ConnType) -> str {
+    match t {
+        .None => "none",
+        .Cable => "cable",
+        .Block => "block",
+    }
+}
+
+/// Cable segment sub-kind stored inside a `CableNode`.
+@derive(Copy, Eq)
+pub enum CableKind {
+    /// Plain `netcable_<color>` (no block connections, no BE).
+    Cable
+    /// Normal `connector_<color>`.
+    Connector
+    /// Advanced `connector` (`advanced_connector_<color>`).
+    AdvancedConnector
+}
+
+/// Returns the ordinal `0..=2` of `k`.
+@budget(max_heap_allocs: 0)
+pub fn CableKind.to_u8(k: CableKind) -> u8 {
+    match k {
+        .Cable => 0u8,
+        .Connector => 1u8,
+        .AdvancedConnector => 2u8,
+    }
+}
+
+/// Decodes a `CableKind` from `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn CableKind.from_u8(v: u8) -> Option<CableKind> {
+    match v {
+        0u8 => .Some(.Cable),
+        1u8 => .Some(.Connector),
+        2u8 => .Some(.AdvancedConnector),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `k` is a normal or advanced connector.
+@budget(max_heap_allocs: 0)
+pub fn CableKind.is_connector(k: CableKind) -> bool {
+    k == .Connector || k == .AdvancedConnector
+}
+
+/// Returns the block/item path for `(kind, color)`.
+@budget(max_heap_allocs: 0)
+pub fn cable_path(kind: CableKind, color: CableColor) -> str {
+    match kind {
+        .Cable => match color {
+            .Blue => "netcable_blue",
+            .Red => "netcable_red",
+            .Yellow => "netcable_yellow",
+            .Green => "netcable_green",
+            .Routing => "netcable_routing",
+        },
+        .Connector => match color {
+            .Blue => "connector_blue",
+            .Red => "connector_red",
+            .Yellow => "connector_yellow",
+            .Green => "connector_green",
+            .Routing => "connector_routing",
+        },
+        .AdvancedConnector => match color {
+            .Blue => "advanced_connector_blue",
+            .Red => "advanced_connector_red",
+            .Yellow => "advanced_connector_yellow",
+            .Green => "advanced_connector_green",
+            .Routing => "advanced_connector_routing",
+        },
+    }
+}
+
+/// All 25 registered XNet block kinds.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// `xnet:controller`.
+    Controller
+    /// `xnet:router`.
+    Router
+    /// `xnet:wireless_router`.
+    WirelessRouter
+    /// `xnet:antenna_base`.
+    AntennaBase
+    /// `xnet:antenna`.
+    Antenna
+    /// `xnet:antenna_dish`.
+    AntennaDish
+    /// `xnet:redstone_proxy`.
+    RedstoneProxy
+    /// `xnet:redstone_proxy_upd`.
+    RedstoneProxyUpd
+    /// `xnet:facade` (full-cube host block for facaded cables and connectors).
+    Facade
+    /// `xnet:machine_frame`.
+    MachineFrame
+    /// `xnet:netcable_<color>`, `connector_<color>`, or `advanced_connector_<color>`.
+    Cable { kind: CableKind, color: CableColor }
+}
+
+/// Returns the registry path (without `xnet:`) for `bk`.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.path(bk: BlockKind) -> str {
+    match bk {
+        .Controller => BLK_CONTROLLER,
+        .Router => BLK_ROUTER,
+        .WirelessRouter => BLK_WIRELESS_ROUTER,
+        .AntennaBase => BLK_ANTENNA_BASE,
+        .Antenna => BLK_ANTENNA,
+        .AntennaDish => BLK_ANTENNA_DISH,
+        .RedstoneProxy => BLK_REDSTONE_PROXY,
+        .RedstoneProxyUpd => BLK_REDSTONE_PROXY_UPD,
+        .Facade => BLK_FACADE,
+        .MachineFrame => BLK_MACHINE_FRAME,
+        .Cable { kind, color } => cable_path(kind, color),
+    }
+}
+
+/// Resolves an `xxh64("xnet:<path>", 0)` block/item hash into a `BlockKind`.
+@budget(max_heap_allocs: 0)
+pub fn block_kind_from_hash(h: u64) -> Option<BlockKind> {
+    if h == 0u64 { return .None }
+    if h == xn_hash(BLK_CONTROLLER) { return .Some(.Controller) }
+    if h == xn_hash(BLK_ROUTER) { return .Some(.Router) }
+    if h == xn_hash(BLK_WIRELESS_ROUTER) { return .Some(.WirelessRouter) }
+    if h == xn_hash(BLK_ANTENNA_BASE) { return .Some(.AntennaBase) }
+    if h == xn_hash(BLK_ANTENNA) { return .Some(.Antenna) }
+    if h == xn_hash(BLK_ANTENNA_DISH) { return .Some(.AntennaDish) }
+    if h == xn_hash(BLK_REDSTONE_PROXY) { return .Some(.RedstoneProxy) }
+    if h == xn_hash(BLK_REDSTONE_PROXY_UPD) { return .Some(.RedstoneProxyUpd) }
+    if h == xn_hash(BLK_FACADE) { return .Some(.Facade) }
+    if h == xn_hash(BLK_MACHINE_FRAME) { return .Some(.MachineFrame) }
+    let kinds: [CableKind; 3] = [.Cable, .Connector, .AdvancedConnector]
+    let cols: [CableColor; 5] = [.Blue, .Red, .Yellow, .Green, .Routing]
+    for ki in 0u64..3u64 {
+        for ci in 0u64..5u64 {
+            if h == xn_hash(cable_path(kinds[ki], cols[ci])) {
+                return .Some(.Cable { kind: kinds[ki], color: cols[ci] })
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `h` is any cable, connector, advanced connector, or facade item (triggers x-ray overlay).
+@budget(max_heap_allocs: 0)
+pub fn is_cable_or_facade_item(h: u64) -> bool {
+    match block_kind_from_hash(h) {
+        .Some(bk) => match bk {
+            .Cable { .. } => true,
+            .Facade => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Wireless antenna tier matching upstream `TileEntityWirelessRouter.TIER_*`.
+@derive(Copy, Eq)
+pub enum AntennaTier {
+    /// Missing or invalid antenna stack (`-1`).
+    Invalid
+    /// `antenna_base` + 1 `antenna` (`0`).
+    Tier1
+    /// `antenna_base` + 2 `antenna` (`1`).
+    Tier2
+    /// `antenna_base` + `antenna_dish` (`2`, infinite & cross-dimension).
+    TierInf
+}
+
+/// Returns a short display label for `t`.
+@budget(max_heap_allocs: 0)
+pub fn AntennaTier.label(t: AntennaTier) -> str {
+    match t {
+        .Invalid => "Missing antenna!",
+        .Tier1 => "Tier 1 (1 Antenna)",
+        .Tier2 => "Tier 2 (2 Antennas)",
+        .TierInf => "Dish (Infinite / Cross-Dim)",
+    }
+}
+
+/// Five channel types matching upstream `ModSetup`.
+@derive(Copy, Eq, Hash)
+pub enum ChannelType {
+    /// Empty unused channel slot (`xnet.none`).
+    None
+    /// Item transport (`xnet.item`).
+    Item
+    /// Fluid transport (`xnet.fluid`).
+    Fluid
+    /// Energy transport (`xnet.energy`).
+    Energy
+    /// Sensor and redstone logic (`xnet.logic`).
+    Logic
+}
+
+/// Returns ordinal `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelType.to_u8(t: ChannelType) -> u8 {
+    match t {
+        .None => 0u8,
+        .Item => 1u8,
+        .Fluid => 2u8,
+        .Energy => 3u8,
+        .Logic => 4u8,
+    }
+}
+
+/// Decodes a `ChannelType` from `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelType.from_u8(v: u8) -> Option<ChannelType> {
+    match v {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Item),
+        2u8 => .Some(.Fluid),
+        3u8 => .Some(.Energy),
+        4u8 => .Some(.Logic),
+        _ => .None,
+    }
+}
+
+/// Returns the upstream channel type ID string (`"xnet.item"`, etc.).
+@budget(max_heap_allocs: 0)
+pub fn ChannelType.id(t: ChannelType) -> str {
+    match t {
+        .None => "xnet.none",
+        .Item => "xnet.item",
+        .Fluid => "xnet.fluid",
+        .Energy => "xnet.energy",
+        .Logic => "xnet.logic",
+    }
+}
+
+/// Parses an upstream channel type ID string.
+pub fn ChannelType.from_id(s: str) -> Option<ChannelType> {
+    if s == "xnet.item" { .Some(.Item) }
+    else if s == "xnet.fluid" { .Some(.Fluid) }
+    else if s == "xnet.energy" { .Some(.Energy) }
+    else if s == "xnet.logic" { .Some(.Logic) }
+    else if s == "xnet.none" { .Some(.None) }
+    else { .None }
+}
+
+/// Returns the human-readable name of `t`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelType.label(t: ChannelType) -> str {
+    match t {
+        .None => "None",
+        .Item => "Item",
+        .Fluid => "Fluid",
+        .Energy => "Energy",
+        .Logic => "Logic",
+    }
+}
+
+/// Returns the iconic upstream XNet channel tab badge RGBA color (matching `guielements.png` row y=80/90).
+@budget(max_heap_allocs: 0)
+pub fn ChannelType.badge_rgba(t: ChannelType) -> u32 {
+    match t {
+        .None => 0x0000_0000u32,
+        .Item => 0x2FA8_2FFFu32,
+        .Energy => 0xE6C2_19FFu32,
+        .Fluid => 0x2255_EEFFu32,
+        .Logic => 0xD91E_1EFFu32,
+    }
+}
+
+/// Item/Fluid channel distribution mode matching upstream `ChannelMode`.
+@derive(Copy, Eq)
+pub enum ChannelMode {
+    /// Fill highest-priority destination first.
+    Priority
+    /// Rotate evenly across accepting destinations.
+    RoundRobin
+}
+
+/// Returns ordinal `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.to_u8(m: ChannelMode) -> u8 {
+    match m { .Priority => 0u8, .RoundRobin => 1u8 }
+}
+
+/// Decodes from `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.from_u8(v: u8) -> Option<ChannelMode> {
+    match v { 0u8 => .Some(.Priority), 1u8 => .Some(.RoundRobin), _ => .None }
+}
+
+/// Returns upstream enum name for JSON.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.json_name(m: ChannelMode) -> str {
+    match m { .Priority => "PRIORITY", .RoundRobin => "ROUNDROBIN" }
+}
+
+/// Returns GUI label.
+@budget(max_heap_allocs: 0)
+pub fn ChannelMode.label(m: ChannelMode) -> str {
+    match m { .Priority => "Priority", .RoundRobin => "Roundrobin" }
+}
+
+/// Connector transfer direction matching upstream `InsExtMode`.
+@derive(Copy, Eq)
+pub enum InsExtMode {
+    /// Insert into connected block.
+    Ins
+    /// Extract from connected block.
+    Ext
+}
+
+/// Returns ordinal `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn InsExtMode.to_u8(m: InsExtMode) -> u8 {
+    match m { .Ins => 0u8, .Ext => 1u8 }
+}
+
+/// Decodes from `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn InsExtMode.from_u8(v: u8) -> Option<InsExtMode> {
+    match v { 0u8 => .Some(.Ins), 1u8 => .Some(.Ext), _ => .None }
+}
+
+/// Returns upstream enum name.
+@budget(max_heap_allocs: 0)
+pub fn InsExtMode.json_name(m: InsExtMode) -> str {
+    match m { .Ins => "INS", .Ext => "EXT" }
+}
+
+/// Returns GUI label.
+@budget(max_heap_allocs: 0)
+pub fn InsExtMode.label(m: InsExtMode) -> str {
+    match m { .Ins => "Ins", .Ext => "Ext" }
+}
+
+/// Item extraction slot selection mode matching upstream `ExtractMode`.
+@derive(Copy, Eq)
+pub enum ExtractMode {
+    /// First non-empty matching slot.
+    First
+    /// Random non-empty slot.
+    Rnd
+    /// Sequential rotating slot order.
+    Order
+}
+
+/// Returns ordinal `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn ExtractMode.to_u8(m: ExtractMode) -> u8 {
+    match m { .First => 0u8, .Rnd => 1u8, .Order => 2u8 }
+}
+
+/// Decodes from `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn ExtractMode.from_u8(v: u8) -> Option<ExtractMode> {
+    match v { 0u8 => .Some(.First), 1u8 => .Some(.Rnd), 2u8 => .Some(.Order), _ => .None }
+}
+
+/// Returns upstream JSON name.
+@budget(max_heap_allocs: 0)
+pub fn ExtractMode.json_name(m: ExtractMode) -> str {
+    match m { .First => "FIRST", .Rnd => "RND", .Order => "ORDER" }
+}
+
+/// Returns GUI label.
+@budget(max_heap_allocs: 0)
+pub fn ExtractMode.label(m: ExtractMode) -> str {
+    match m { .First => "First", .Rnd => "Rnd", .Order => "Order" }
+}
+
+/// Item extraction batch size mode matching upstream `StackMode`.
+@derive(Copy, Eq)
+pub enum StackMode {
+    /// Extract 1 item per operation.
+    Single
+    /// Extract up to one full stack (`min(max_stack, 64)`) per operation.
+    Stack
+    /// Extract up to user-specified `extract_amount` (`1..=64`) per operation.
+    Count
+}
+
+/// Returns ordinal `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn StackMode.to_u8(m: StackMode) -> u8 {
+    match m { .Single => 0u8, .Stack => 1u8, .Count => 2u8 }
+}
+
+/// Decodes from `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn StackMode.from_u8(v: u8) -> Option<StackMode> {
+    match v { 0u8 => .Some(.Single), 1u8 => .Some(.Stack), 2u8 => .Some(.Count), _ => .None }
+}
+
+/// Returns upstream JSON name.
+@budget(max_heap_allocs: 0)
+pub fn StackMode.json_name(m: StackMode) -> str {
+    match m { .Single => "SINGLE", .Stack => "STACK", .Count => "COUNT" }
+}
+
+/// Returns GUI label.
+@budget(max_heap_allocs: 0)
+pub fn StackMode.label(m: StackMode) -> str {
+    match m { .Single => "Single", .Stack => "Stack", .Count => "Count" }
+}
+
+/// Connector redstone control mode matching upstream `RSMode`.
+@derive(Copy, Eq)
+pub enum RsMode {
+    /// Always active regardless of redstone.
+    Ignored
+    /// Active only when connector redstone input is 0.
+    Off
+    /// Active only when connector redstone input is > 0.
+    On
+    /// Active for one operation on each rising redstone edge.
+    Pulse
+}
+
+/// Returns ordinal `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn RsMode.to_u8(m: RsMode) -> u8 {
+    match m { .Ignored => 0u8, .Off => 1u8, .On => 2u8, .Pulse => 3u8 }
+}
+
+/// Decodes from `0..=3`.
+@budget(max_heap_allocs: 0)
+pub fn RsMode.from_u8(v: u8) -> Option<RsMode> {
+    match v {
+        0u8 => .Some(.Ignored),
+        1u8 => .Some(.Off),
+        2u8 => .Some(.On),
+        3u8 => .Some(.Pulse),
+        _ => .None,
+    }
+}
+
+/// Returns upstream JSON name.
+@budget(max_heap_allocs: 0)
+pub fn RsMode.json_name(m: RsMode) -> str {
+    match m { .Ignored => "IGNORED", .Off => "OFF", .On => "ON", .Pulse => "PULSE" }
+}
+
+/// Returns short GUI label.
+@budget(max_heap_allocs: 0)
+pub fn RsMode.short_label(m: RsMode) -> str {
+    match m { .Ignored => "RS:-", .Off => "RS:0", .On => "RS:1", .Pulse => "RS:P" }
+}
+
+/// Returns tooltip text for `m`.
+@budget(max_heap_allocs: 0)
+pub fn RsMode.tooltip(m: RsMode) -> str {
+    match m {
+        .Ignored => "Redstone mode: Ignored",
+        .Off => "Redstone mode: Off to activate",
+        .On => "Redstone mode: On to activate",
+        .Pulse => "Redstone mode: One op on pulse",
+    }
+}
+
+/// Logic connector mode matching upstream `LogicMode`.
+@derive(Copy, Eq)
+pub enum LogicMode {
+    /// Read up to 4 sensors and set controller logic colors.
+    Sensor
+    /// Emit a redstone signal (`0..=15`) from logic colors/gates.
+    Output
+}
+
+/// Returns ordinal `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn LogicMode.to_u8(m: LogicMode) -> u8 {
+    match m { .Sensor => 0u8, .Output => 1u8 }
+}
+
+/// Decodes from `0..=1`.
+@budget(max_heap_allocs: 0)
+pub fn LogicMode.from_u8(v: u8) -> Option<LogicMode> {
+    match v { 0u8 => .Some(.Sensor), 1u8 => .Some(.Output), _ => .None }
+}
+
+/// Returns upstream JSON name.
+@budget(max_heap_allocs: 0)
+pub fn LogicMode.json_name(m: LogicMode) -> str {
+    match m { .Sensor => "SENSOR", .Output => "OUTPUT" }
+}
+
+/// Returns GUI label.
+@budget(max_heap_allocs: 0)
+pub fn LogicMode.label(m: LogicMode) -> str {
+    match m { .Sensor => "Sensor", .Output => "Output" }
+}
+
+/// Logic sensor target kind matching upstream `SensorMode`.
+@derive(Copy, Eq)
+pub enum SensorMode {
+    /// Disabled sensor row.
+    Off
+    /// Count items in connected inventory (optional filter item).
+    Item
+    /// Count fluid (mB) in connected tank (optional bucket filter).
+    Fluid
+    /// Read energy (RF/FE) in connected block.
+    Energy
+    /// Read redstone signal (`0..=15`) on connected block.
+    Rs
+}
+
+/// Returns ordinal `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn SensorMode.to_u8(m: SensorMode) -> u8 {
+    match m { .Off => 0u8, .Item => 1u8, .Fluid => 2u8, .Energy => 3u8, .Rs => 4u8 }
+}
+
+/// Decodes from `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn SensorMode.from_u8(v: u8) -> Option<SensorMode> {
+    match v {
+        0u8 => .Some(.Off),
+        1u8 => .Some(.Item),
+        2u8 => .Some(.Fluid),
+        3u8 => .Some(.Energy),
+        4u8 => .Some(.Rs),
+        _ => .None,
+    }
+}
+
+/// Returns upstream JSON name.
+@budget(max_heap_allocs: 0)
+pub fn SensorMode.json_name(m: SensorMode) -> str {
+    match m { .Off => "OFF", .Item => "ITEM", .Fluid => "FLUID", .Energy => "ENERGY", .Rs => "RS" }
+}
+
+/// Returns compact GUI label.
+@budget(max_heap_allocs: 0)
+pub fn SensorMode.label(m: SensorMode) -> str {
+    match m { .Off => "Off", .Item => "Item", .Fluid => "Fluid", .Energy => "RF", .Rs => "Rs" }
+}
+
+/// Sensor comparison operator matching upstream `Operator`.
+@derive(Copy, Eq)
+pub enum Operator {
+    /// `==`.
+    Equal
+    /// `!=`.
+    NotEqual
+    /// `<`.
+    Less
+    /// `>`.
+    Greater
+    /// `<=`.
+    LessOrEqual
+    /// `>=`.
+    GreaterOrEqual
+}
+
+/// Returns ordinal `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn Operator.to_u8(op: Operator) -> u8 {
+    match op {
+        .Equal => 0u8, .NotEqual => 1u8, .Less => 2u8,
+        .Greater => 3u8, .LessOrEqual => 4u8, .GreaterOrEqual => 5u8,
+    }
+}
+
+/// Decodes from `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn Operator.from_u8(v: u8) -> Option<Operator> {
+    match v {
+        0u8 => .Some(.Equal), 1u8 => .Some(.NotEqual), 2u8 => .Some(.Less),
+        3u8 => .Some(.Greater), 4u8 => .Some(.LessOrEqual), 5u8 => .Some(.GreaterOrEqual),
+        _ => .None,
+    }
+}
+
+/// Returns symbol string (`=`, `!=`, `<`, `>`, `<=`, `>=`).
+@budget(max_heap_allocs: 0)
+pub fn Operator.code(op: Operator) -> str {
+    match op {
+        .Equal => "=", .NotEqual => "!=", .Less => "<",
+        .Greater => ">", .LessOrEqual => "<=", .GreaterOrEqual => ">=",
+    }
+}
+
+/// Returns upstream JSON enum name (preserving upstream `GREATOROREQUAL` spelling).
+@budget(max_heap_allocs: 0)
+pub fn Operator.json_name(op: Operator) -> str {
+    match op {
+        .Equal => "EQUAL", .NotEqual => "NOTEQUAL", .Less => "LESS",
+        .Greater => "GREATER", .LessOrEqual => "LESSOREQUAL", .GreaterOrEqual => "GREATOROREQUAL",
+    }
+}
+
+/// Evaluates `lhs <op> rhs`.
+@budget(max_heap_allocs: 0)
+pub fn Operator.eval(op: Operator, lhs: i64, rhs: i64) -> bool {
+    match op {
+        .Equal => lhs == rhs,
+        .NotEqual => lhs != rhs,
+        .Less => lhs < rhs,
+        .Greater => lhs > rhs,
+        .LessOrEqual => lhs <= rhs,
+        .GreaterOrEqual => lhs >= rhs,
+    }
+}
+
+/// All 12 logic output gate/filter modes matching upstream `LogicFilter`.
+@derive(Copy, Eq)
+pub enum LogicFilter {
+    /// Pass input 1 directly.
+    Direct
+    /// Invert input 1.
+    Inverted
+    /// `in1 || in2`.
+    Or
+    /// `in1 && in2`.
+    And
+    /// `!(in1 || in2)`.
+    Nor
+    /// `!(in1 && in2)`.
+    Nand
+    /// `in1 != in2`.
+    Xor
+    /// `in1 == in2`.
+    Xnor
+    /// T-flip-flop toggled on rising edge of input 1.
+    Latch
+    /// Pulse once after `counting_holder` rising edges of input 1.
+    Counter
+    /// Pulse once every `ticks_holder` ticks (`>= 5`).
+    Timer
+    /// Constant output.
+    Static
+}
+
+/// Returns ordinal `0..=11`.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.to_u8(f: LogicFilter) -> u8 {
+    match f {
+        .Direct => 0u8, .Inverted => 1u8, .Or => 2u8, .And => 3u8,
+        .Nor => 4u8, .Nand => 5u8, .Xor => 6u8, .Xnor => 7u8,
+        .Latch => 8u8, .Counter => 9u8, .Timer => 10u8, .Static => 11u8,
+    }
+}
+
+/// Decodes from `0..=11`.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.from_u8(v: u8) -> Option<LogicFilter> {
+    match v {
+        0u8 => .Some(.Direct), 1u8 => .Some(.Inverted), 2u8 => .Some(.Or), 3u8 => .Some(.And),
+        4u8 => .Some(.Nor), 5u8 => .Some(.Nand), 6u8 => .Some(.Xor), 7u8 => .Some(.Xnor),
+        8u8 => .Some(.Latch), 9u8 => .Some(.Counter), 10u8 => .Some(.Timer), 11u8 => .Some(.Static),
+        _ => .None,
+    }
+}
+
+/// Returns upstream JSON enum name.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.json_name(f: LogicFilter) -> str {
+    match f {
+        .Direct => "DIRECT", .Inverted => "INVERTED", .Or => "OR", .And => "AND",
+        .Nor => "NOR", .Nand => "NAND", .Xor => "XOR", .Xnor => "XNOR",
+        .Latch => "LATCH", .Counter => "COUNTER", .Timer => "TIMER", .Static => "STATIC",
+    }
+}
+
+/// Returns GUI label matching upstream `StringUtils.capitalize(name.toLowerCase())`.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.label(f: LogicFilter) -> str {
+    match f {
+        .Direct => "Direct", .Inverted => "Inverted", .Or => "Or", .And => "And",
+        .Nor => "Nor", .Nand => "Nand", .Xor => "Xor", .Xnor => "Xnor",
+        .Latch => "Latch", .Counter => "Counter", .Timer => "Timer", .Static => "Static",
+    }
+}
+
+/// Returns `true` when `f` accepts a second input color channel.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.uses_two_inputs(f: LogicFilter) -> bool {
+    match f {
+        .Or | .And | .Nor | .Nand | .Xor | .Xnor => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `f` accepts at least one input color channel.
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.uses_input1(f: LogicFilter) -> bool {
+    match f {
+        .Timer | .Static => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` when `f` supports optional `impulse` mode (1..=9999 ticks).
+@budget(max_heap_allocs: 0)
+pub fn LogicFilter.supports_impulse(f: LogicFilter) -> bool {
+    match f {
+        .Direct | .Inverted | .Or | .And | .Nor | .Nand | .Xor | .Xnor => true,
+        _ => false,
+    }
+}
+
+/// Total number of logic colors (`0 = OFF`, `1..=15` active colors, matching `rftoolsbase.api.xnet.channels.Color`).
+pub const LOGIC_COLOR_COUNT: u8 = 16u8
+
+/// Returns the opaque RGBA swatch color for logic color index `0..=15`.
+@budget(max_heap_allocs: 0)
+pub fn logic_color_rgba(idx: u8) -> u32 {
+    match idx {
+        0u8 => 0x0000_00FFu32,
+        1u8 => 0xFFFF_FFFFu32,
+        2u8 => 0xFF00_00FFu32,
+        3u8 => 0x00FF_00FFu32,
+        4u8 => 0x0000_FFFFu32,
+        5u8 => 0xFFFF_00FFu32,
+        6u8 => 0x00FF_FFFFu32,
+        7u8 => 0xFF00_FFFFu32,
+        8u8 => 0xFF88_00FFu32,
+        9u8 => 0x8888_88FFu32,
+        10u8 => 0x8800_00FFu32,
+        11u8 => 0x0088_00FFu32,
+        12u8 => 0x0000_88FFu32,
+        13u8 => 0x8888_00FFu32,
+        14u8 => 0x0088_88FFu32,
+        15u8 => 0x8800_88FFu32,
+        _ => 0x0000_00FFu32,
+    }
+}
+
+/// Returns the upstream `Color` enum name for index `0..=15`.
+@budget(max_heap_allocs: 0)
+pub fn logic_color_name(idx: u8) -> str {
+    match idx {
+        0u8 => "OFF",
+        1u8 => "WHITE",
+        2u8 => "RED",
+        3u8 => "GREEN",
+        4u8 => "BLUE",
+        5u8 => "YELLOW",
+        6u8 => "CYAN",
+        7u8 => "PURPLE",
+        8u8 => "ORANGE",
+        9u8 => "GRAY",
+        10u8 => "DARK_RED",
+        11u8 => "DARK_GREEN",
+        12u8 => "DARK_BLUE",
+        13u8 => "DARK_YELLOW",
+        14u8 => "DARK_CYAN",
+        15u8 => "DARK_PURPLE",
+        _ => "OFF",
+    }
+}
+
+/// Parses an upstream `Color` enum name into `0..=15`.
+pub fn logic_color_from_name(s: str) -> u8 {
+    let u: str = ascii_upper(s.trim())
+    for i in 0u8..16u8 {
+        if u == logic_color_name(i) { return i }
+    }
+    0u8
+}
+
+/// Dimension-qualified 3D integer block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct Pos3 {
+    /// Dimension ID (`0` = overworld, `-1` = nether, `1` = end).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `Pos3`.
+@budget(max_heap_allocs: 0)
+pub fn pos3(dim: i32, x: i32, y: i32, z: i32) -> Pos3 {
+    Pos3 { dim: dim, x: x, y: y, z: z }
+}
+
+/// Steps `p` by 1 block along `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn Pos3.step(p: Pos3, face: u8) -> Pos3 {
+    match face {
+        0u8 => Pos3 { dim: p.dim, x: p.x, y: p.y - 1i32, z: p.z },
+        1u8 => Pos3 { dim: p.dim, x: p.x, y: p.y + 1i32, z: p.z },
+        2u8 => Pos3 { dim: p.dim, x: p.x, y: p.y, z: p.z - 1i32 },
+        3u8 => Pos3 { dim: p.dim, x: p.x, y: p.y, z: p.z + 1i32 },
+        4u8 => Pos3 { dim: p.dim, x: p.x - 1i32, y: p.y, z: p.z },
+        5u8 => Pos3 { dim: p.dim, x: p.x + 1i32, y: p.y, z: p.z },
+        _ => p,
+    }
+}
+
+/// Returns squared Euclidean distance between two block positions (using `f64` to avoid overflow).
+@budget(max_heap_allocs: 0)
+pub fn Pos3.dist_sq(a: Pos3, b: Pos3) -> f64 {
+    let dx: f64 = (a.x.to_i64() - b.x.to_i64()).to_f64()
+    let dy: f64 = (a.y.to_i64() - b.y.to_i64()).to_f64()
+    let dz: f64 = (a.z.to_i64() - b.z.to_i64()).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Lexicographical comparison of two `Pos3` values.
+@budget(max_heap_allocs: 0)
+pub fn Pos3.cmp(a: Pos3, b: Pos3) -> Ordering {
+    if a.dim != b.dim { return if a.dim < b.dim { .Less } else { .Greater } }
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } }
+    if a.z != b.z { return if a.z < b.z { .Less } else { .Greater } }
+    .Equal
+}
+
+/// Block position plus the face of that block touched by a connector (matches upstream `SidedPos`).
+@derive(Copy, Eq, Hash)
+pub struct SidedPos {
+    /// Connected machine/block coordinate.
+    pub pos: Pos3
+    /// Face of `pos` facing the connector (`connector_pos == pos.step(side)`).
+    pub side: u8
+}
+
+/// 128-bit player UUID (`0, 0` means public/no owner).
+@derive(Copy, Eq, Hash)
+pub struct Uuid128 {
+    /// Most significant 64 bits.
+    pub hi: u64
+    /// Least significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the zero (public / unset) UUID.
+@budget(max_heap_allocs: 0)
+pub fn Uuid128.zero() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is zero (unset/public).
+@budget(max_heap_allocs: 0)
+pub fn Uuid128.is_zero(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Folds a 64-bit `xxh64` item hash into Marrow's non-zero 28-bit `ResourceKey` ID.
+@budget(max_heap_allocs: 0)
+pub fn fold_resource_id28(id_hash: u64) -> u32 {
+    let raw: u32 = ((id_hash ^ (id_hash >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Canonical item identity (`xxh64("ns:path", 0)` + interned `MCP1` `meta_id`).
+@derive(Copy, Eq, Hash)
+pub struct ItemKey {
+    /// Full 64-bit item registry hash (`0` when empty).
+    pub hash: u64
+    /// Interned component patch ID (`0` when plain).
+    pub meta_id: u32
+}
+
+/// Returns an empty `ItemKey`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.empty() -> ItemKey {
+    ItemKey { hash: 0u64, meta_id: 0u32 }
+}
+
+/// Returns `true` when `k` is non-empty and does not carry `META_ID_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.is_valid(k: ItemKey) -> bool {
+    k.hash != 0u64 && k.meta_id != META_ID_INVALID
+}
+
+/// Converts `k` into a `resource.ResourceKey` for `Ui.item` / `ItemView`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.to_resource_key(k: ItemKey) -> resource.ResourceKey {
+    if k.hash == 0u64 {
+        resource.key_empty()
+    } else if k.meta_id == 0u32 {
+        resource.key_from_bits(k.hash)
+    } else {
+        resource.key_new(resource.ResourceKind.Item, fold_resource_id28(k.hash), k.meta_id)
+    }
+}
+
+/// Discrete item stack preserving full 64-bit item hash and 32-bit `meta_id`.
+@derive(Copy, Eq)
+pub struct ItemStack {
+    /// Item identity.
+    pub key: ItemKey
+    /// Item count (`<= 0` means empty).
+    pub count: i64
+}
+
+/// Returns an empty `ItemStack`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.empty() -> ItemStack {
+    ItemStack { key: ItemKey.empty(), count: 0i64 }
+}
+
+/// Constructs an `ItemStack`, normalizing zero hash or non-positive count to empty.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.new(hash: u64, meta_id: u32, count: i64) -> ItemStack {
+    if hash == 0u64 || count <= 0i64 {
+        ItemStack.empty()
+    } else {
+        ItemStack { key: ItemKey { hash: hash, meta_id: meta_id }, count: count }
+    }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.is_empty(s: ItemStack) -> bool {
+    s.key.hash == 0u64 || s.count <= 0i64
+}
+
+/// Returns `true` when `a` and `b` are non-empty with identical `(hash, meta_id)` (neither invalid).
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.same_item_and_meta(a: ItemStack, b: ItemStack) -> bool {
+    !ItemStack.is_empty(a)
+        && !ItemStack.is_empty(b)
+        && a.key.hash == b.key.hash
+        && a.key.meta_id == b.key.meta_id
+        && a.key.meta_id != META_ID_INVALID
+}
+
+/// Converts a `marrow.StackHandle` into an `ItemStack`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.from_handle(h: marrow.StackHandle) -> ItemStack {
+    if h.key.bits == 0u64 || h.amount <= 0i64 {
+        return ItemStack.empty()
+    }
+    let meta: u32 = (h.aux_val & 0xFFFF_FFFFu64).to_u32()
+    ItemStack { key: ItemKey { hash: h.key.bits, meta_id: meta }, count: h.amount }
+}
+
+/// Converts an `ItemStack` into a `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.to_handle(s: ItemStack) -> marrow.StackHandle {
+    if ItemStack.is_empty(s) {
+        marrow.stack_handle_empty()
+    } else {
+        marrow.StackHandle {
+            key: resource.key_from_bits(s.key.hash),
+            amount: s.count,
+            aux_val: s.key.meta_id.to_u64(),
+        }
+    }
+}
+
+/// Returns a lowercase ASCII copy of `s` (non-ASCII UTF-8 bytes preserved).
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Returns an uppercase ASCII copy of `s` (non-ASCII UTF-8 bytes preserved).
+pub fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let raw: [u8] = s
+    std.text.from_utf8_slice(raw[0u64..cut]) ?? ""
+}
+
+/// Extracts `"ns:path"` from a `BlockState` string like `"minecraft:furnace[facing=north,lit=false]"`.
+pub fn parse_block_state_id(state_name: str) -> str {
+    let raw: [u8] = state_name
+    for i in 0u64..raw.len() {
+        if raw[i] == '[' {
+            return std.text.from_utf8_slice(raw[0u64..i]) ?? ""
+        }
+    }
+    state_name.clone()
+}
+
+/// Extracts the value of property `prop` from `"ns:path[k1=v1,k2=v2]"`, or `""` when absent.
+pub fn parse_block_state_prop(state_name: str, prop: str) -> str {
+    let raw: [u8] = state_name
+    let open: u64 = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == '[' { open = i
+break }
+    }
+    if open + 1u64 >= raw.len() { return "" }
+    let close: u64 = raw.len()
+    if raw[close - 1u64] == ']' { close -= 1u64 }
+    let inner: str = std.text.from_utf8_slice(raw[(open + 1u64)..close]) ?? ""
+    let parts: Vec<str> = inner.split(",")
+    for i in 0u64..parts.len() {
+        let kv: Vec<str> = parts[i].split("=")
+        if kv.len() == 2u64 && kv[0u64].trim() == prop {
+            return kv[1u64].trim()
+        }
+    }
+    ""
+}
+
+/// Formats a canonical `BlockState` string for a cable or connector (alphabetical property order).
+pub fn cable_block_state_name(kind: CableKind, color: CableColor, sides: [ConnType; 6], waterlogged: bool) -> str {
+    let path: str = cable_path(kind, color)
+    let wl: str = if waterlogged { "true" } else { "false" }
+    let d: str = ConnType.name(sides[0u64])
+    let u: str = ConnType.name(sides[1u64])
+    let n: str = ConnType.name(sides[2u64])
+    let s: str = ConnType.name(sides[3u64])
+    let w: str = ConnType.name(sides[4u64])
+    let e: str = ConnType.name(sides[5u64])
+    "xnet:${path}[down=${d},east=${e},north=${n},south=${s},up=${u},waterlogged=${wl},west=${w}]"
+}
+
+/// Formats a canonical `BlockState` string for `controller`, `router`, or `wireless_router`.
+pub fn machine_block_state_name(path: str, facing: u8, error: bool) -> str {
+    let es: str = if error { "true" } else { "false" }
+    let fnm: str = face_name(if facing < 6u8 { facing } else { FACE_NORTH })
+    "xnet:${path}[error=${es},facing=${fnm}]"
+}
+
+/// Formats a non-negative integer with compact `K`/`M` suffix for RF/FE readouts.
+pub fn format_rf(v: i64) -> str {
+    if v <= 0i64 { return "0" }
+    if v < 10_000i64 { return "${v}" }
+    if v < 1_000_000i64 {
+        let k: i64 = v / 1000i64
+        let t: i64 = (v % 1000i64) / 100i64
+        return if t > 0i64 { "${k}.${t}k" } else { "${k}k" }
+    }
+    let m: i64 = v / 1_000_000i64
+    let t: i64 = (v % 1_000_000i64) / 100_000i64
+    if t > 0i64 { "${m}.${t}M" } else { "${m}M" }
+}
+
+/// Returns `true` when `s` is a truthy host config flag (`"1"` or `"true"`).
+pub fn cfg_truthy(s: str) -> bool {
+    let t: str = ascii_lower(s.trim())
+    t == "1" || t == "true"
+}
+
+/// Deterministic xorshift64* PRNG step (zero-allocation, used for `ExtractMode.Rnd` and fuzzing).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn rng_next(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Returns the next valid item/fluid speed unit (`speed` = ticks / 5 for item, ticks / 10 for fluid).
+/// Normal connectors step `2, 4, 6, ..., 40` (10..200 item ticks / 20..400 fluid ticks).
+/// Advanced connectors step `1, 2, 3, ..., 40` (5..200 item ticks / 10..400 fluid ticks).
+@budget(max_heap_allocs: 0)
+pub fn cycle_speed_unit(cur: u8, advanced: bool, backwards: bool) -> u8 {
+    let step: u8 = if advanced { 1u8 } else { 2u8 }
+    let min_v: u8 = if advanced { 1u8 } else { 2u8 }
+    let max_v: u8 = 40u8
+    let c: u8 = normalize_speed_unit(cur, advanced)
+    if backwards {
+        if c <= min_v { max_v } else { c - step }
+    } else {
+        if c + step > max_v { min_v } else { c + step }
+    }
+}
+
+/// Clamps and aligns a speed unit (`1..=40`) to normal (even `2..=40`) or advanced (`1..=40`).
+@budget(max_heap_allocs: 0)
+pub fn normalize_speed_unit(cur: u8, advanced: bool) -> u8 {
+    if advanced {
+        if cur < 1u8 { 2u8 } else if cur > 40u8 { 40u8 } else { cur }
+    } else {
+        let c: u8 = if cur < 2u8 { 2u8 } else if cur > 40u8 { 40u8 } else { cur }
+        if (c & 1u8) != 0u8 { if c + 1u8 <= 40u8 { c + 1u8 } else { 40u8 } } else { c }
+    }
+}

@@ -1,0 +1,1157 @@
+namespace xnet
+
+// World I/O effect services (`XnRead`, `XnWrite`), node placement/removal,
+// SoA/CSR `WorldBlob` topology builder, Router publishing, and Wireless Router logic.
+
+/// Snapshot of one external fluid tank slot.
+@derive(Copy, Eq)
+pub struct FluidSlot {
+    /// Fluid `xxh64("ns:fluid", 0)` (`0` when empty).
+    pub fluid_hash: u64
+    /// Stored amount in mB.
+    pub amount: i64
+    /// Capacity in mB.
+    pub capacity: i64
+}
+
+/// Snapshot of one external item slot (vanilla `Container` or `PortBus`).
+@derive(Copy, Eq)
+pub struct ExtItemSlot {
+    /// Raw slot index (`STORAGE_SLOT_ANY` for `PortBus` endpoints).
+    pub raw_slot: u16
+    /// Stack stored in this slot.
+    pub stack: ItemStack
+}
+
+/// Read-only world & `PortBus` service used by both live MC `26.4.1` and deterministic tests.
+pub service XnRead {
+    /// Returns `true` when the chunk holding `pos` is loaded.
+    fn is_loaded(pos: Pos3) -> bool
+    /// Returns the `BlockState` string at `pos`, or `""` when air/unloaded.
+    fn block_state_name(pos: Pos3) -> str
+    /// Returns the pick-block / icon item hash for the block at `pos` (`0` when air).
+    fn block_icon_hash(pos: Pos3) -> u64
+    /// Returns `true` when `pos` exposes an external item handler on `face` (vanilla container or `PortBus`).
+    fn has_item_handler(pos: Pos3, face: u8) -> bool
+    /// Fills `out` with up to `out.len()` item slots at `(pos, face)` and returns the count written.
+    fn read_item_slots(pos: Pos3, face: u8, mut out: [ExtItemSlot]) -> u32
+    /// Returns `true` when `pos` exposes an external `PortBus` fluid endpoint on `face`.
+    fn has_fluid_handler(pos: Pos3, face: u8) -> bool
+    /// Fills `out` with up to `out.len()` fluid tank slots at `(pos, face)` and returns the count written.
+    fn read_fluid_slots(pos: Pos3, face: u8, mut out: [FluidSlot]) -> u32
+    /// Returns `(present, stored, capacity, can_extract, can_insert, res_hash)` for an external energy endpoint.
+    fn energy_info(pos: Pos3, face: u8) -> (bool, i64, i64, bool, bool, u64)
+    /// Returns the weak redstone signal (`0..=15`) emitted by `pos` toward `face` (or max if `FACE_NONE`).
+    fn redstone_signal_at(pos: Pos3, face: u8) -> u8
+    /// Returns the best incoming neighbor redstone signal (`0..=15`) at `pos`.
+    fn redstone_input_at(pos: Pos3) -> u8
+    /// Returns the damage value of `(item_hash, meta_id)` (`0` when undamaged).
+    fn item_damage(key: ItemKey) -> u32
+    /// Returns `true` when `item_hash` carries `tag_hash`.
+    fn item_has_tag(item_hash: u64, tag_hash: u64) -> bool
+    /// Returns `true` when `a_hash` and `b_hash` share at least one item tag (and `has_any` for `a_hash`).
+    fn items_share_tag(a_hash: u64, b_hash: u64) -> (bool, bool)
+}
+
+/// Mutating world & `PortBus` service used by both live MC `26.4.1` and deterministic tests.
+pub service XnWrite {
+    /// Inserts up to `amount` of `key` into external `(pos, face)`. Returns inserted count.
+    fn item_insert(pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64
+    /// Extracts up to `max_amount` of `key` from external `(pos, face, raw_slot)`. Returns extracted count.
+    fn item_extract(pos: Pos3, face: u8, raw_slot: u16, key: ItemKey, max_amount: i64, simulate: bool) -> i64
+    /// Inserts up to `amount` mB of `fluid_hash` into external `(pos, face)`. Returns inserted mB.
+    fn fluid_insert(pos: Pos3, face: u8, fluid_hash: u64, amount: i64, simulate: bool) -> i64
+    /// Extracts up to `max_amount` mB of `fluid_hash` from external `(pos, face)`. Returns extracted mB.
+    fn fluid_extract(pos: Pos3, face: u8, fluid_hash: u64, max_amount: i64, simulate: bool) -> i64
+    /// Inserts up to `amount` RF/FE into external `(pos, face)`. Returns accepted RF/FE.
+    fn energy_insert(pos: Pos3, face: u8, res_hash: u64, amount: i64, simulate: bool) -> i64
+    /// Extracts up to `max_amount` RF/FE from external `(pos, face)`. Returns extracted RF/FE.
+    fn energy_extract(pos: Pos3, face: u8, res_hash: u64, max_amount: i64, simulate: bool) -> i64
+    /// Updates sided weak and strong redstone output (`0..=15`) on a connector/facade at `pos`.
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6])
+    /// Writes a canonical `BlockState` string at `pos`.
+    fn set_block_state_name(pos: Pos3, state_name: str)
+    /// Drops an overflow stack in-world (defensive rollback only; never used in normal flow).
+    fn drop_overflow(pos: Pos3, stack: ItemStack)
+}
+
+/// Returns `true` when `block_id` is a vanilla or XNet redstone-connectable block
+/// (matching upstream `ConnectorBlock.isConnectable`).
+pub fn is_redstone_connectable_id(block_id: str) -> bool {
+    if block_id == "xnet:redstone_proxy" || block_id == "xnet:redstone_proxy_upd" { return true }
+    if block_id == "minecraft:redstone_lamp"
+        || block_id == "minecraft:piston"
+        || block_id == "minecraft:sticky_piston"
+        || block_id == "minecraft:redstone_wire"
+        || block_id == "minecraft:redstone_block"
+        || block_id == "minecraft:redstone_torch"
+        || block_id == "minecraft:redstone_wall_torch"
+        || block_id == "minecraft:lever"
+        || block_id == "minecraft:repeater"
+        || block_id == "minecraft:comparator"
+        || block_id == "minecraft:observer"
+        || block_id == "minecraft:target"
+        || block_id == "minecraft:daylight_detector"
+        || block_id == "minecraft:tripwire_hook"
+        || block_id == "minecraft:trapped_chest"
+        || block_id == "minecraft:lectern"
+        || block_id == "minecraft:sculk_sensor"
+        || block_id == "minecraft:calibrated_sculk_sensor"
+        || block_id == "minecraft:lightning_rod"
+        || block_id == "minecraft:detector_rail"
+        || block_id == "minecraft:jukebox"
+        || block_id == "minecraft:note_block"
+        || block_id == "minecraft:dispenser"
+        || block_id == "minecraft:dropper"
+        || block_id == "minecraft:crafter"
+        || block_id == "minecraft:copper_bulb"
+        || block_id == "minecraft:exposed_copper_bulb"
+        || block_id == "minecraft:weathered_copper_bulb"
+        || block_id == "minecraft:oxidized_copper_bulb"
+        || block_id == "minecraft:waxed_copper_bulb"
+        || block_id == "minecraft:waxed_exposed_copper_bulb"
+        || block_id == "minecraft:waxed_weathered_copper_bulb"
+        || block_id == "minecraft:waxed_oxidized_copper_bulb"
+    {
+        return true
+    }
+    if block_id.ends_with("_button") || block_id.ends_with("_pressure_plate") {
+        return true
+    }
+    false
+}
+
+/// Returns `true` when a routing connector can attach to `target` (Router or Wireless Router).
+@budget(max_heap_allocs: 0)
+pub fn is_connectable_routing(w: XNetWorld, target: Pos3) -> bool {
+    w.router_by_pos.contains(target) || w.wr_by_pos.contains(target)
+}
+
+/// Returns `true` when a non-routing connector at `conn_pos` can attach along `facing`.
+pub fn is_connectable(w: XNetWorld, conn_pos: Pos3, facing: u8) -> bool needs { XnRead } {
+    if facing >= 6u8 { return false }
+    if w.cable_by_pos.lookup(conn_pos) is .Some(ci) {
+        let k: u64 = ci.to_u64()
+        if !CableKind.is_connector(w.cables[k].kind) { return false }
+        if !CableNode.is_side_enabled(w.cables[k], facing) { return false }
+    }
+    let target: Pos3 = Pos3.step(conn_pos, facing)
+    if w.cable_by_pos.contains(target) { return false }
+    if w.ctrl_by_pos.contains(target) || w.router_by_pos.contains(target) || w.wr_by_pos.contains(target) {
+        // Note: WirelessRouter is also an energy TE so normal connectors can power it!
+        return true
+    }
+    if !XnRead.is_loaded(target) { return false }
+    let sn: str = XnRead.block_state_name(target)
+    if sn.is_empty() { return false }
+    let bid: str = parse_block_state_id(sn)
+    if bid.is_empty() || bid == "minecraft:air" || bid == "minecraft:cave_air" || bid == "minecraft:void_air" {
+        return false
+    }
+    if is_redstone_connectable_id(bid) { return true }
+    let opp: u8 = face_opposite(facing)
+    if XnRead.has_item_handler(target, opp) || XnRead.has_item_handler(target, FACE_NONE) { return true }
+    if XnRead.has_fluid_handler(target, opp) || XnRead.has_fluid_handler(target, FACE_NONE) { return true }
+    let (ep1, _s1, _c1, _e1, _i1, _r1) = XnRead.energy_info(target, opp)
+    if ep1 { return true }
+    let (ep2, _s2, _c2, _e2, _i2, _r2) = XnRead.energy_info(target, FACE_NONE)
+    if ep2 { return true }
+    if XnRead.redstone_signal_at(target, opp) > 0u8 { return true }
+    false
+}
+
+/// Computes the 6-face `ConnType` array for `w.cables[ci]`.
+pub fn compute_cable_sides(w: XNetWorld, ci: u64) -> [ConnType; 6] needs { XnRead } {
+    let out: [ConnType; 6] = [.None; 6]
+    if ci >= w.cables.len() { return out }
+    let pos: Pos3 = w.cables[ci].pos
+    let kind: CableKind = w.cables[ci].kind
+    let col: CableColor = w.cables[ci].color
+    let is_conn: bool = CableKind.is_connector(kind)
+    let en_mask: u8 = w.cables[ci].enabled_mask
+    for f in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(pos, f)
+        if w.cable_by_pos.lookup(nb) is .Some(ni) {
+            if w.cables[ni.to_u64()].color == col {
+                out[f.to_u64()] = .Cable
+            }
+        } else if is_conn && (en_mask & (1u8 << f)) != 0u8 {
+            if col == .Routing {
+                if is_connectable_routing(w, nb) {
+                    out[f.to_u64()] = .Block
+                }
+            } else if is_connectable(w, pos, f) {
+                out[f.to_u64()] = .Block
+            }
+        }
+    }
+    out
+}
+
+/// Places or replaces a cable/connector node at `pos`. Returns the assigned `consumer_id` (`0` for plain cable).
+pub fn place_cable(
+    mut w: XNetWorld,
+    pos: Pos3,
+    kind: CableKind,
+    color: CableColor,
+    preferred_consumer: u32,
+) -> Option<u32> {
+    if w.cable_by_pos.contains(pos) {
+        let _ = remove_cable(mut w, pos)
+    }
+    if w.cables.len() >= MAX_CABLE_NODES { return .None }
+    let cid: u32 = if CableKind.is_connector(kind) {
+        XNetWorld.alloc_consumer_id(mut w, preferred_consumer)
+    } else {
+        0u32
+    }
+    let idx: u32 = w.cables.len().to_u32()
+    w.cables.push(CableNode.new(pos, kind, color, cid))
+    w.cable_by_pos.insert(pos, idx)
+    if cid != 0u32 {
+        w.cable_by_consumer.insert(cid, idx)
+    }
+    w.topo_dirty = true
+    w.dirty = true
+    w.rev += 1u64
+    .Some(cid)
+}
+
+/// Removes a cable/connector node at `pos` (swap-remove keeping maps consistent).
+pub fn remove_cable(mut w: XNetWorld, pos: Pos3) -> Option<CableNode> {
+    let .Some(idx_u32) = w.cable_by_pos.remove(pos) else { return .None }
+    let idx: u64 = idx_u32.to_u64()
+    let last: u64 = w.cables.len() - 1u64
+    let removed_cid: u32 = w.cables[idx].consumer_id
+    if removed_cid != 0u32 {
+        let _ = w.cable_by_consumer.remove(removed_cid)
+    }
+    let removed: CableNode = if idx == last {
+        w.cables.pop() ?? CableNode.new(pos, .Cable, .Blue, 0u32)
+    } else {
+        let tail: CableNode = w.cables.pop() ?? CableNode.new(pos, .Cable, .Blue, 0u32)
+        let tp: Pos3 = tail.pos
+        let tcid: u32 = tail.consumer_id
+        let old: CableNode = std.mem.replace<CableNode>(mut w.cables[idx], move tail)
+        w.cable_by_pos.insert(tp, idx_u32)
+        if tcid != 0u32 {
+            w.cable_by_consumer.insert(tcid, idx_u32)
+        }
+        old
+    }
+    w.topo_dirty = true
+    w.dirty = true
+    w.rev += 1u64
+    .Some(move removed)
+}
+
+/// Upgrades a normal connector at `pos` to an `AdvancedConnector` in place, preserving
+/// `consumer_id`, `name`, `enabled_mask`, `energy`, `power_out`, `mimic_state`, and all channel settings.
+/// Returns `0` = not a connector, `1` = already advanced, `2` = upgraded.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_connector_in_place(mut w: XNetWorld, pos: Pos3) -> u8 {
+    let .Some(idx) = w.cable_by_pos.lookup(pos) else { return 0u8 }
+    let i: u64 = idx.to_u64()
+    match w.cables[i].kind {
+        .Cable => 0u8,
+        .AdvancedConnector => 1u8,
+        .Connector => {
+            w.cables[i].kind = .AdvancedConnector
+            w.topo_dirty = true
+            w.dirty = true
+            w.rev += 1u64
+            2u8
+        },
+    }
+}
+
+/// Places a Controller at `pos`.
+pub fn place_controller(mut w: XNetWorld, pos: Pos3, facing: u8) -> Option<u32> {
+    if w.ctrl_by_pos.contains(pos) { let _ = remove_controller(mut w, pos) }
+    if w.controllers.len() >= MAX_MACHINE_NODES { return .None }
+    let nid: u32 = XNetWorld.alloc_network_id(mut w)
+    let idx: u32 = w.controllers.len().to_u32()
+    w.controllers.push(ControllerNode.new(pos, facing, nid))
+    w.ctrl_by_pos.insert(pos, idx)
+    w.topo_dirty = true
+    w.dirty = true
+    w.rev += 1u64
+    .Some(nid)
+}
+
+/// Removes a Controller at `pos`.
+pub fn remove_controller(mut w: XNetWorld, pos: Pos3) -> Option<ControllerNode> {
+    let .Some(idx_u32) = w.ctrl_by_pos.remove(pos) else { return .None }
+    let idx: u64 = idx_u32.to_u64()
+    let last: u64 = w.controllers.len() - 1u64
+    let removed: ControllerNode = if idx == last {
+        w.controllers.pop() ?? ControllerNode.new(pos, FACE_NORTH, 0u32)
+    } else {
+        let tail: ControllerNode = w.controllers.pop() ?? ControllerNode.new(pos, FACE_NORTH, 0u32)
+        let tp: Pos3 = tail.pos
+        let old: ControllerNode = std.mem.replace<ControllerNode>(mut w.controllers[idx], move tail)
+        w.ctrl_by_pos.insert(tp, idx_u32)
+        old
+    }
+    w.topo_dirty = true
+    w.dirty = true
+    w.rev += 1u64
+    .Some(move removed)
+}
+
+/// Places a Router at `pos`.
+pub fn place_router(mut w: XNetWorld, pos: Pos3, facing: u8, owner: Uuid128) -> bool {
+    if w.router_by_pos.contains(pos) { let _ = remove_router(mut w, pos) }
+    if w.routers.len() >= MAX_MACHINE_NODES { return false }
+    let idx: u32 = w.routers.len().to_u32()
+    w.routers.push(RouterNode.new(pos, facing, owner))
+    w.router_by_pos.insert(pos, idx)
+    w.topo_dirty = true
+    w.dirty = true
+    w.rev += 1u64
+    true
+}
+
+/// Removes a Router at `pos`.
+pub fn remove_router(mut w: XNetWorld, pos: Pos3) -> Option<RouterNode> {
+    let .Some(idx_u32) = w.router_by_pos.remove(pos) else { return .None }
+    let idx: u64 = idx_u32.to_u64()
+    let last: u64 = w.routers.len() - 1u64
+    let removed: RouterNode = if idx == last {
+        w.routers.pop() ?? RouterNode.new(pos, FACE_NORTH, Uuid128.zero())
+    } else {
+        let tail: RouterNode = w.routers.pop() ?? RouterNode.new(pos, FACE_NORTH, Uuid128.zero())
+        let tp: Pos3 = tail.pos
+        let old: RouterNode = std.mem.replace<RouterNode>(mut w.routers[idx], move tail)
+        w.router_by_pos.insert(tp, idx_u32)
+        old
+    }
+    w.topo_dirty = true
+    w.wireless_version += 1u64
+    w.dirty = true
+    w.rev += 1u64
+    .Some(move removed)
+}
+
+/// Places a Wireless Router at `pos`.
+pub fn place_wireless_router(mut w: XNetWorld, pos: Pos3, facing: u8, owner: Uuid128) -> bool {
+    if w.wr_by_pos.contains(pos) { let _ = remove_wireless_router(mut w, pos) }
+    if w.wireless_routers.len() >= MAX_MACHINE_NODES { return false }
+    let idx: u32 = w.wireless_routers.len().to_u32()
+    w.wireless_routers.push(WirelessRouterNode.new(pos, facing, owner))
+    w.wr_by_pos.insert(pos, idx)
+    w.topo_dirty = true
+    w.wireless_version += 1u64
+    w.dirty = true
+    w.rev += 1u64
+    true
+}
+
+/// Removes a Wireless Router at `pos` and prunes its active wireless transmissions.
+pub fn remove_wireless_router(mut w: XNetWorld, pos: Pos3) -> Option<WirelessRouterNode> {
+    let .Some(idx_u32) = w.wr_by_pos.remove(pos) else { return .None }
+    let idx: u64 = idx_u32.to_u64()
+    let last: u64 = w.wireless_routers.len() - 1u64
+    let removed: WirelessRouterNode = if idx == last {
+        w.wireless_routers.pop() ?? WirelessRouterNode.new(pos, FACE_NORTH, Uuid128.zero())
+    } else {
+        let tail: WirelessRouterNode = w.wireless_routers.pop() ?? WirelessRouterNode.new(pos, FACE_NORTH, Uuid128.zero())
+        let tp: Pos3 = tail.pos
+        let old: WirelessRouterNode = std.mem.replace<WirelessRouterNode>(mut w.wireless_routers[idx], move tail)
+        w.wr_by_pos.insert(tp, idx_u32)
+        old
+    }
+    // Remove active broadcasts owned by this wireless router.
+    let i: u64 = 0u64
+    while i < w.wireless.len() {
+        if w.wireless[i].router_pos == pos {
+            let l: u64 = w.wireless.len() - 1u64
+            if i != l {
+                let tail: WirelessEntry = w.wireless.pop() ?? WirelessEntry {
+                    name: "", ch_type: .None, owner: Uuid128.zero(), router_pos: pos, routing_blob_id: 0u32, age: 0i32,
+                }
+                w.wireless[i] = move tail
+            } else {
+                let _ = w.wireless.pop() ?? WirelessEntry { name: "", ch_type: .None, owner: Uuid128.zero(), router_pos: pos3(0i32, 0i32, 0i32, 0i32), routing_blob_id: 0u32, age: 0i32 }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    w.topo_dirty = true
+    w.wireless_version += 1u64
+    w.dirty = true
+    w.rev += 1u64
+    .Some(move removed)
+}
+
+/// Inserts RF/FE into a Controller (honoring `controller_max_rf` and `controller_rf_per_tick`).
+@budget(max_heap_allocs: 0)
+pub fn controller_receive_energy(mut w: XNetWorld, ci: u64, amount: i64, simulate: bool) -> i64 {
+    if ci >= w.controllers.len() || amount <= 0i64 { return 0i64 }
+    let cap: i64 = w.config.controller_max_rf
+    let space: i64 = if cap > w.controllers[ci].energy { cap - w.controllers[ci].energy } else { 0i64 }
+    let rate_left: i64 = if w.config.controller_rf_per_tick > w.controllers[ci].recv_this_tick {
+        w.config.controller_rf_per_tick - w.controllers[ci].recv_this_tick
+    } else { 0i64 }
+    let take: i64 = std.num.min(amount, std.num.min(space, rate_left))
+    if take > 0i64 && !simulate {
+        w.controllers[ci].energy += take
+        w.controllers[ci].recv_this_tick += take
+        w.dirty = true
+    }
+    take
+}
+
+/// Inserts RF/FE into a Wireless Router (honoring `wireless_router_max_rf` and `wireless_router_rf_per_tick`).
+@budget(max_heap_allocs: 0)
+pub fn wireless_receive_energy(mut w: XNetWorld, wi: u64, amount: i64, simulate: bool) -> i64 {
+    if wi >= w.wireless_routers.len() || amount <= 0i64 { return 0i64 }
+    let cap: i64 = w.config.wireless_router_max_rf
+    let space: i64 = if cap > w.wireless_routers[wi].energy { cap - w.wireless_routers[wi].energy } else { 0i64 }
+    let rate_left: i64 = if w.config.wireless_router_rf_per_tick > w.wireless_routers[wi].recv_this_tick {
+        w.config.wireless_router_rf_per_tick - w.wireless_routers[wi].recv_this_tick
+    } else { 0i64 }
+    let take: i64 = std.num.min(amount, std.num.min(space, rate_left))
+    if take > 0i64 && !simulate {
+        w.wireless_routers[wi].energy += take
+        w.wireless_routers[wi].recv_this_tick += take
+        w.dirty = true
+    }
+    take
+}
+
+/// Inserts pushed RF/FE into a Connector's internal buffer on `side` (matching upstream `receiveEnergyInternal`).
+@budget(max_heap_allocs: 0)
+pub fn connector_receive_energy(mut w: XNetWorld, ci: u64, side: u8, amount: i64, simulate: bool) -> i64 {
+    if ci >= w.cables.len() || amount <= 0i64 { return 0i64 }
+    if !CableKind.is_connector(w.cables[ci].kind) { return 0i64 }
+    let adv: bool = w.cables[ci].kind == .AdvancedConnector
+    let cap: i64 = XNetConfig.max_rf_buf(w.config, adv)
+    let space: i64 = if cap > w.cables[ci].energy { cap - w.cables[ci].energy } else { 0i64 }
+    if space <= 0i64 { return 0i64 }
+    let allow: i64 = if side < 6u8 {
+        w.cables[ci].input_from_side[side.to_u64()]
+    } else {
+        // Unsided push: use max armed side allowance.
+        let mx: i64 = 0i64
+        for f in 0u64..6u64 {
+            if w.cables[ci].input_from_side[f] > mx { mx = w.cables[ci].input_from_side[f] }
+        }
+        mx
+    }
+    if allow <= 0i64 { return 0i64 }
+    let take: i64 = std.num.min(amount, std.num.min(allow, space))
+    if take > 0i64 && !simulate {
+        w.cables[ci].energy += take
+        if side < 6u8 {
+            w.cables[ci].input_from_side[side.to_u64()] -= take
+        } else {
+            for f in 0u64..6u64 {
+                if w.cables[ci].input_from_side[f] >= take {
+                    w.cables[ci].input_from_side[f] -= take
+                    break
+                }
+            }
+        }
+        w.dirty = true
+    }
+    take
+}
+
+/// Updates a connector's incoming redstone level and increments `pulse_counter` on `0 -> >0` rising edge.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn connector_set_power_in(mut w: XNetWorld, ci: u64, powered: u8) {
+    if ci >= w.cables.len() { return }
+    let p: u8 = if powered > 15u8 { 15u8 } else { powered }
+    if w.cables[ci].power_in == 0u8 && p > 0u8 {
+        w.cables[ci].pulse_counter = w.cables[ci].pulse_counter + 1u32
+    }
+    w.cables[ci].power_in = p
+}
+
+priv fn vec_contains_u32(v: Vec<u32>, start: u64, val: u32) -> bool {
+    for i in start..v.len() {
+        if v[i] == val { return true }
+    }
+    false
+}
+
+/// Rebuilds the SoA/CSR connected-component `BlobGraphCsr`, assigns `blob_id`/`network_id`,
+/// detects multi-controller conflicts (`error = true`), and recomputes Router published-channel counts.
+pub fn rebuild_topology(mut w: XNetWorld) {
+    let nc: u64 = w.cables.len()
+    w.graph.blob_ids.clear()
+    w.graph.blob_color.clear()
+    w.graph.blob_dim.clear()
+    w.graph.consumer_off.clear()
+    w.graph.consumer_cables.clear()
+    w.graph.ctrl_off.clear()
+    w.graph.ctrl_indices.clear()
+    w.graph.router_off.clear()
+    w.graph.router_indices.clear()
+    w.graph.wireless_off.clear()
+    w.graph.wireless_indices.clear()
+    w.graph.consumer_off.push(0u32)
+    w.graph.ctrl_off.push(0u32)
+    w.graph.router_off.push(0u32)
+    w.graph.wireless_off.push(0u32)
+
+    w.graph.visited.clear()
+    for i in 0u64..nc {
+        w.graph.visited.push(0u32)
+        w.cables[i].blob_id = 0u32
+        w.cables[i].network_id = 0u32
+    }
+    for i in 0u64..w.controllers.len() {
+        w.controllers[i].blob_id = 0u32
+        w.controllers[i].error = false
+    }
+    for i in 0u64..w.routers.len() {
+        w.routers[i].routing_blob_id = 0u32
+    }
+    for i in 0u64..w.wireless_routers.len() {
+        w.wireless_routers[i].routing_blob_id = 0u32
+    }
+
+    // Step 1: BFS same-color connected components of cables & connectors.
+    let next_blob: u32 = 1u32
+    for start in 0u64..nc {
+        if w.graph.visited[start] != 0u32 { continue }
+        let bid: u32 = next_blob
+        next_blob += 1u32
+        let col: CableColor = w.cables[start].color
+        let dim: i32 = w.cables[start].pos.dim
+        w.graph.blob_ids.push(bid)
+        w.graph.blob_color.push(CableColor.to_u8(col))
+        w.graph.blob_dim.push(dim)
+
+        w.graph.bfs_queue.clear()
+        w.graph.visited[start] = bid
+        w.graph.bfs_queue.push(start.to_u32())
+        let r_start: u64 = w.graph.router_indices.len()
+        let wr_start: u64 = w.graph.wireless_indices.len()
+        let head: u64 = 0u64
+        while head < w.graph.bfs_queue.len() {
+            let cur_u: u32 = w.graph.bfs_queue[head]
+            head += 1u64
+            let cur: u64 = cur_u.to_u64()
+            w.cables[cur].blob_id = bid
+            let cpos: Pos3 = w.cables[cur].pos
+            let is_conn: bool = CableKind.is_connector(w.cables[cur].kind)
+            let en_mask: u8 = w.cables[cur].enabled_mask
+            if is_conn {
+                w.graph.consumer_cables.push(cur_u)
+            }
+            for f in 0u8..6u8 {
+                let nb: Pos3 = Pos3.step(cpos, f)
+                if w.cable_by_pos.lookup(nb) is .Some(ni_u) {
+                    let ni: u64 = ni_u.to_u64()
+                    if w.graph.visited[ni] == 0u32 && w.cables[ni].color == col {
+                        w.graph.visited[ni] = bid
+                        w.graph.bfs_queue.push(ni_u)
+                    }
+                } else if is_conn && (en_mask & (1u8 << f)) != 0u8 {
+                    if w.router_by_pos.lookup(nb) is .Some(ri_u) {
+                        if !vec_contains_u32(w.graph.router_indices, r_start, ri_u) {
+                            w.graph.router_indices.push(ri_u)
+                        }
+                        if col == .Routing && w.routers[ri_u.to_u64()].routing_blob_id == 0u32 {
+                            w.routers[ri_u.to_u64()].routing_blob_id = bid
+                        }
+                    }
+                    if col == .Routing {
+                        if w.wr_by_pos.lookup(nb) is .Some(wi_u) {
+                            if !vec_contains_u32(w.graph.wireless_indices, wr_start, wi_u) {
+                                w.graph.wireless_indices.push(wi_u)
+                            }
+                            if w.wireless_routers[wi_u.to_u64()].routing_blob_id == 0u32 {
+                                w.wireless_routers[wi_u.to_u64()].routing_blob_id = bid
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.graph.consumer_off.push(w.graph.consumer_cables.len().to_u32())
+        w.graph.router_off.push(w.graph.router_indices.len().to_u32())
+        w.graph.wireless_off.push(w.graph.wireless_indices.len().to_u32())
+    }
+
+    // Step 2: Attach each Controller to an adjacent enabled non-routing Connector
+    // (preserving its previous `attached_color` when still present, matching upstream `findNeighbourConnector`).
+    for ci in 0u64..w.controllers.len() {
+        let cpos: Pos3 = w.controllers[ci].pos
+        let prev_col: u8 = w.controllers[ci].attached_color
+        let chosen_blob: u32 = 0u32
+        let chosen_col: u8 = 255u8
+        for f in 0u8..6u8 {
+            let nb: Pos3 = Pos3.step(cpos, f)
+            if w.cable_by_pos.lookup(nb) is .Some(ki_u) {
+                let ki: u64 = ki_u.to_u64()
+                if !CableKind.is_connector(w.cables[ki].kind) { continue }
+                let col: CableColor = w.cables[ki].color
+                if col == .Routing { continue }
+                if !CableNode.is_side_enabled(w.cables[ki], face_opposite(f)) { continue }
+                let cu: u8 = CableColor.to_u8(col)
+                if cu == prev_col {
+                    chosen_blob = w.cables[ki].blob_id
+                    chosen_col = cu
+                    break
+                }
+                if chosen_blob == 0u32 {
+                    chosen_blob = w.cables[ki].blob_id
+                    chosen_col = cu
+                }
+            }
+        }
+        w.controllers[ci].blob_id = chosen_blob
+        w.controllers[ci].attached_color = chosen_col
+    }
+
+    // Step 3: Build `ctrl_off` / `ctrl_indices` CSR, detect 2+ controllers on one blob, and assign `network_id`.
+    let bcount: u64 = w.graph.blob_ids.len()
+    for bi in 0u64..bcount {
+        let bid: u32 = (bi + 1u64).to_u32()
+        let c_start: u64 = w.graph.ctrl_indices.len()
+        for ci in 0u64..w.controllers.len() {
+            if w.controllers[ci].blob_id == bid {
+                w.graph.ctrl_indices.push(ci.to_u32())
+            }
+        }
+        let c_end: u64 = w.graph.ctrl_indices.len()
+        w.graph.ctrl_off.push(c_end.to_u32())
+        if c_end - c_start > 1u64 {
+            for k in c_start..c_end {
+                let ci: u64 = w.graph.ctrl_indices[k].to_u64()
+                w.controllers[ci].error = true
+            }
+        }
+    }
+    for i in 0u64..nc {
+        let bid: u32 = w.cables[i].blob_id
+        let (cs, ce) = BlobGraphCsr.ctrl_span(w.graph, bid)
+        if ce > cs {
+            let ci: u64 = w.graph.ctrl_indices[cs].to_u64()
+            w.cables[i].network_id = w.controllers[ci].network_id
+        } else if w.cables[i].color == .Routing {
+            w.cables[i].network_id = bid
+        }
+    }
+
+    // Step 4: Recompute published-channel counts & error flags on all Routers.
+    recompute_router_counts(mut w)
+
+    w.graph.version += 1u64
+    w.topo_dirty = false
+}
+
+/// Ensures `w.graph` is up to date.
+pub fn ensure_topology(mut w: XNetWorld) {
+    if w.topo_dirty {
+        rebuild_topology(mut w)
+    }
+}
+
+/// Recomputes distinct published channel counts and `error` flags across all Routers.
+pub fn recompute_router_counts(mut w: XNetWorld) {
+    let max_pub: u64 = clamp_i64(w.config.max_published_channels, 1i64, CFG_INT_MAX).to_u64()
+    for ri in 0u64..w.routers.len() {
+        let names: Set<str> = Set.new<str>()
+        let rbid: u32 = w.routers[ri].routing_blob_id
+        if rbid != 0u32 {
+            let (rs, re) = BlobGraphCsr.router_span(w.graph, rbid)
+            for k in rs..re {
+                let ori: u64 = w.graph.router_indices[k].to_u64()
+                for mi in 0u64..w.routers[ori].mappings.len() {
+                    let pn: str = w.routers[ori].mappings[mi].published_name.clone()
+                    if !pn.is_empty() { let _ = names.insert(move pn) }
+                }
+            }
+        } else {
+            for mi in 0u64..w.routers[ri].mappings.len() {
+                let pn: str = w.routers[ri].mappings[mi].published_name.clone()
+                if !pn.is_empty() { let _ = names.insert(move pn) }
+            }
+        }
+        let cnt: u64 = names.len()
+        w.routers[ri].channel_count = cnt.to_u32()
+        w.routers[ri].error = cnt > max_pub
+    }
+}
+
+/// Updates or removes a Router's published name for `(ctrl_pos, channel)`.
+pub fn update_router_publish_name(mut w: XNetWorld, router_pos: Pos3, ctrl_pos: Pos3, channel: u8, raw_name: str) -> bool {
+    if channel.to_u64() >= MAX_CHANNELS { return false }
+    let .Some(ri_u) = w.router_by_pos.lookup(router_pos) else { return false }
+    let ri: u64 = ri_u.to_u64()
+    let name: str = truncate_utf8(raw_name.trim(), MAX_NAME_BYTES)
+    let found: Option<u64> = .None
+    for i in 0u64..w.routers[ri].mappings.len() {
+        if w.routers[ri].mappings[i].controller_pos == ctrl_pos && w.routers[ri].mappings[i].channel == channel {
+            found = .Some(i)
+            break
+        }
+    }
+    if name.is_empty() {
+        if found is .Some(fi) {
+            let last: u64 = w.routers[ri].mappings.len() - 1u64
+            if fi != last {
+                let tail: RouterMapping = w.routers[ri].mappings.pop() ?? RouterMapping { controller_pos: ctrl_pos, channel: channel, published_name: "" }
+                w.routers[ri].mappings[fi] = move tail
+            } else {
+                let _ = w.routers[ri].mappings.pop() ?? RouterMapping { controller_pos: ctrl_pos, channel: channel, published_name: "" }
+            }
+        }
+    } else if found is .Some(fi) {
+        w.routers[ri].mappings[fi].published_name = move name
+    } else {
+        if w.routers[ri].mappings.len() >= MAX_ROUTER_MAPPINGS { return false }
+        w.routers[ri].mappings.push(RouterMapping {
+            controller_pos: ctrl_pos,
+            channel: channel,
+            published_name: move name,
+        })
+    }
+    ensure_topology(mut w)
+    recompute_router_counts(mut w)
+    w.wireless_version += 1u64
+    w.dirty = true
+    w.rev += 1u64
+    true
+}
+
+/// Returns the single non-error Controller index owning `blob_id`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn controller_for_blob(w: XNetWorld, blob_id: u32) -> Option<u64> {
+    if blob_id == 0u32 { return .None }
+    let (cs, ce) = BlobGraphCsr.ctrl_span(w.graph, blob_id)
+    if ce - cs != 1u64 { return .None }
+    let ci: u64 = w.graph.ctrl_indices[cs].to_u64()
+    if ci >= w.controllers.len() || w.controllers[ci].error { return .None }
+    .Some(ci)
+}
+
+/// Detects the antenna tier stacked directly above a Wireless Router at `pos`.
+pub fn detect_antenna_tier(pos: Pos3) -> AntennaTier needs { XnRead } {
+    let p1: Pos3 = pos3(pos.dim, pos.x, pos.y + 1i32, pos.z)
+    if parse_block_state_id(XnRead.block_state_name(p1)) != "xnet:antenna_base" {
+        return .Invalid
+    }
+    let p2: Pos3 = pos3(pos.dim, pos.x, pos.y + 2i32, pos.z)
+    let b2: str = parse_block_state_id(XnRead.block_state_name(p2))
+    if b2 == "xnet:antenna_dish" { return .TierInf }
+    if b2 != "xnet:antenna" { return .Invalid }
+    let p3: Pos3 = pos3(pos.dim, pos.x, pos.y + 3i32, pos.z)
+    if parse_block_state_id(XnRead.block_state_name(p3)) == "xnet:antenna" {
+        .Tier2
+    } else {
+        .Tier1
+    }
+}
+
+/// Converts an `AntennaTier` into its configured range (`-1` invalid, `ANTENNA_RANGE_INF` dish).
+@budget(max_heap_allocs: 0)
+pub fn antenna_range_for_tier(cfg: XNetConfig, tier: AntennaTier) -> i64 {
+    match tier {
+        .Invalid => -1i64,
+        .Tier1 => cfg.antenna_tier1_range,
+        .Tier2 => cfg.antenna_tier2_range,
+        .TierInf => ANTENNA_RANGE_INF,
+    }
+}
+
+/// Returns `true` when two Wireless Routers are mutually in range (including cross-dimension dishes).
+@budget(max_heap_allocs: 0)
+pub fn wireless_in_range(a: WirelessRouterNode, b: WirelessRouterNode) -> bool {
+    if a.error || b.error { return false }
+    if a.range >= ANTENNA_RANGE_INF && b.range >= ANTENNA_RANGE_INF { return true }
+    if a.range <= 0i64 || b.range <= 0i64 { return false }
+    if a.pos.dim != b.pos.dim { return false }
+    let r: f64 = std.num.min(a.range, b.range).to_f64()
+    Pos3.dist_sq(a.pos, b.pos) <= r * r
+}
+
+/// Records or refreshes an active wireless channel broadcast.
+pub fn transmit_wireless_channel(
+    mut w: XNetWorld,
+    name: str,
+    ch_type: ChannelType,
+    owner: Uuid128,
+    router_pos: Pos3,
+    routing_blob_id: u32,
+) {
+    if name.is_empty() || ch_type == .None || routing_blob_id == 0u32 { return }
+    for i in 0u64..w.wireless.len() {
+        if w.wireless[i].router_pos == router_pos
+            && w.wireless[i].ch_type == ch_type
+            && w.wireless[i].owner == owner
+            && w.wireless[i].name == name
+        {
+            let changed: bool = w.wireless[i].routing_blob_id != routing_blob_id
+            w.wireless[i].age = 0i32
+            w.wireless[i].routing_blob_id = routing_blob_id
+            if changed { w.wireless_version += 1u64 }
+            return
+        }
+    }
+    if w.wireless.len() >= MAX_WIRELESS_ENTRIES { return }
+    w.wireless.push(WirelessEntry {
+        name: name.clone(),
+        ch_type: ch_type,
+        owner: owner,
+        router_pos: router_pos,
+        routing_blob_id: routing_blob_id,
+        age: 0i32,
+    })
+    w.wireless_version += 1u64
+    w.dirty = true
+}
+
+/// Ages and expires wireless channel broadcasts (`age > 40`, matching upstream `XNetWirelessChannels.tick`).
+pub fn tick_wireless_expiry(mut w: XNetWorld, amount: i32) {
+    if w.wireless.is_empty() { return }
+    let removed_any: bool = false
+    let i: u64 = 0u64
+    while i < w.wireless.len() {
+        let na: i32 = w.wireless[i].age + amount
+        if na > WIRELESS_MAX_AGE {
+            let last: u64 = w.wireless.len() - 1u64
+            if i != last {
+                let tail: WirelessEntry = w.wireless.pop() ?? WirelessEntry {
+                    name: "", ch_type: .None, owner: Uuid128.zero(), router_pos: pos3(0i32, 0i32, 0i32, 0i32), routing_blob_id: 0u32, age: 0i32,
+                }
+                w.wireless[i] = move tail
+            } else {
+                let _ = w.wireless.pop() ?? WirelessEntry { name: "", ch_type: .None, owner: Uuid128.zero(), router_pos: pos3(0i32, 0i32, 0i32, 0i32), routing_blob_id: 0u32, age: 0i32 }
+            }
+            removed_any = true
+        } else {
+            w.wireless[i].age = na
+            i += 1u64
+        }
+    }
+    if removed_any {
+        w.wireless_version += 1u64
+        w.dirty = true
+    }
+}
+
+/// Collects all unique `(published_name, ch_type)` pairs published by `w.routers[ri]`.
+pub fn router_published_pairs(w: XNetWorld, ri: u64) -> Vec<(str, ChannelType)> {
+    let out: Vec<(str, ChannelType)> = Vec.new<(str, ChannelType)>()
+    if ri >= w.routers.len() || w.routers[ri].error { return out }
+    let rpos: Pos3 = w.routers[ri].pos
+    let seen_ctrl: Vec<u64> = Vec.new<u64>()
+    for f in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(rpos, f)
+        let .Some(ki_u) = w.cable_by_pos.lookup(nb) else { continue }
+        let ki: u64 = ki_u.to_u64()
+        if !CableKind.is_connector(w.cables[ki].kind) || w.cables[ki].color == .Routing { continue }
+        if !CableNode.is_side_enabled(w.cables[ki], face_opposite(f)) { continue }
+        let .Some(ci) = controller_for_blob(w, w.cables[ki].blob_id) else { continue }
+        let dup_c: bool = false
+        for s in 0u64..seen_ctrl.len() { if seen_ctrl[s] == ci { dup_c = true
+                break } }
+        if dup_c { continue }
+        seen_ctrl.push(ci)
+        let cpos: Pos3 = w.controllers[ci].pos
+        for ch in 0u64..MAX_CHANNELS {
+            let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+            if ct == .None || w.controllers[ci].channels[ch].name.is_empty() { continue }
+            let pn: str = RouterNode.published_name(w.routers[ri], cpos, ch.to_u8())
+            if pn.is_empty() { continue }
+            let dup: bool = false
+            for oi in 0u64..out.len() {
+                if out[oi].1 == ct && out[oi].0 == pn {
+                    dup = true
+                    break
+                }
+            }
+            if !dup { out.push((move pn, ct)) }
+        }
+    }
+    out
+}
+
+/// Ticks all Wireless Routers (every 10 ticks: checks antenna tier, syncs error state, broadcasts published channels).
+pub fn tick_wireless_routers(mut w: XNetWorld) needs { XnRead, XnWrite } {
+    for wi in 0u64..w.wireless_routers.len() {
+        w.wireless_routers[wi].recv_this_tick = 0i64
+        let pos: Pos3 = w.wireless_routers[wi].pos
+        if !XnRead.is_loaded(pos) { continue }
+        w.wireless_routers[wi].counter -= 1i32
+        if w.wireless_routers[wi].counter > 0i32 { continue }
+        w.wireless_routers[wi].counter = WIRELESS_TICK_INTERVAL
+
+        let tier: AntennaTier = detect_antenna_tier(pos)
+        let range: i64 = antenna_range_for_tier(w.config, tier)
+        let err: bool = range < 0i64
+        if w.wireless_routers[wi].range != range || w.wireless_routers[wi].tier != tier {
+            w.wireless_routers[wi].tier = tier
+            w.wireless_routers[wi].range = range
+            w.wireless_version += 1u64
+            w.rev += 1u64
+        }
+        w.wireless_routers[wi].error = err
+        let err_b: u8 = if err { 1u8 } else { 0u8 }
+        if w.wireless_routers[wi].synced_error != err_b {
+            w.wireless_routers[wi].synced_error = err_b
+            let sn: str = machine_block_state_name(BLK_WIRELESS_ROUTER, w.wireless_routers[wi].facing, err)
+            XnWrite.set_block_state_name(pos, sn)
+        }
+
+        let rbid: u32 = w.wireless_routers[wi].routing_blob_id
+        if err || rbid == 0u32 { continue }
+        let cost: i64 = XNetConfig.wireless_rf_for_tier(w.config, tier)
+        let owner: Uuid128 = WirelessRouterNode.broadcast_owner(w.wireless_routers[wi])
+        let (rs, re) = BlobGraphCsr.router_span(w.graph, rbid)
+        let r_list: Vec<u64> = Vec.with_capacity<u64>(re - rs)
+        for k in rs..re { r_list.push(w.graph.router_indices[k].to_u64()) }
+        for k in 0u64..r_list.len() {
+            let pairs: Vec<(str, ChannelType)> = router_published_pairs(w, r_list[k])
+            for pi in 0u64..pairs.len() {
+                let pn: str = pairs[pi].0.clone()
+                let ct: ChannelType = pairs[pi].1
+                if w.wireless_routers[wi].energy >= cost {
+                    if cost > 0i64 {
+                        w.wireless_routers[wi].energy -= cost
+                        w.dirty = true
+                    }
+                    transmit_wireless_channel(mut w, pn, ct, owner, pos, rbid)
+                }
+            }
+        }
+    }
+}
+
+/// Collects sorted `ConnectedBlockView` rows for `GuiController` (and whole-channel paste matching).
+pub fn collect_connected_blocks(w: XNetWorld, ci: u64) -> Vec<ConnectedBlockView> needs { XnRead } {
+    let out: Vec<ConnectedBlockView> = Vec.new<ConnectedBlockView>()
+    if ci >= w.controllers.len() { return out }
+    let bid: u32 = w.controllers[ci].blob_id
+    if bid == 0u32 { return out }
+    let (cs, ce) = BlobGraphCsr.consumer_span(w.graph, bid)
+    for k in cs..ce {
+        let ki: u64 = w.graph.consumer_cables[k].to_u64()
+        if ki >= w.cables.len() { continue }
+        let cpos: Pos3 = w.cables[ki].pos
+        let cid: u32 = w.cables[ki].consumer_id
+        let adv: bool = w.cables[ki].kind == .AdvancedConnector
+        let cname: str = w.cables[ki].name.clone()
+        for f in 0u8..6u8 {
+            if !is_connectable(w, cpos, f) { continue }
+            let tp: Pos3 = Pos3.step(cpos, f)
+            let sp: SidedPos = SidedPos { pos: tp, side: face_opposite(f) }
+            let sn: str = XnRead.block_state_name(tp)
+            let block_id: str = if !sn.is_empty() {
+                parse_block_state_id(sn)
+            } else if w.ctrl_by_pos.contains(tp) {
+                "xnet:controller"
+            } else if w.router_by_pos.contains(tp) {
+                "xnet:router"
+            } else if w.wr_by_pos.contains(tp) {
+                "xnet:wireless_router"
+            } else {
+                "minecraft:air"
+            }
+            let icon_h: u64 = XnRead.block_icon_hash(tp)
+            let eff_h: u64 = if icon_h != 0u64 { icon_h } else { prim.id_hash_full(block_id) }
+            let nm0: str = ItemCatalog.name_of(w.catalog, eff_h)
+            let bname: str = if nm0.starts_with("Item #") || nm0 == "Empty" { pretty_block_id(block_id) } else { nm0 }
+            out.push(ConnectedBlockView {
+                sided_pos: sp,
+                conn_pos: cpos,
+                consumer_id: cid,
+                conn_side: f,
+                advanced: adv,
+                block_id: move block_id,
+                icon_hash: eff_h,
+                block_name: move bname,
+                conn_name: cname.clone(),
+            })
+        }
+    }
+    // Deterministic insertion sort by (block_id, pos, side) matching upstream.
+    let n: u64 = out.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 {
+            let swap: bool = if out[j - 1u64].block_id != out[j].block_id {
+                out[j].block_id < out[j - 1u64].block_id
+            } else {
+                match Pos3.cmp(out[j].sided_pos.pos, out[j - 1u64].sided_pos.pos) {
+                    .Less => true,
+                    .Greater => false,
+                    .Equal => out[j].sided_pos.side < out[j - 1u64].sided_pos.side,
+                }
+            }
+            if !swap { break }
+            let tmp: ConnectedBlockView = std.mem.replace<ConnectedBlockView>(mut out[j], ConnectedBlockView {
+                sided_pos: SidedPos { pos: pos3(0i32, 0i32, 0i32, 0i32), side: 0u8 },
+                conn_pos: pos3(0i32, 0i32, 0i32, 0i32),
+                consumer_id: 0u32, conn_side: 0u8, advanced: false,
+                block_id: "", icon_hash: 0u64, block_name: "", conn_name: "",
+            })
+            let prev: ConnectedBlockView = std.mem.replace<ConnectedBlockView>(mut out[j - 1u64], move tmp)
+            out[j] = move prev
+            j -= 1u64
+        }
+    }
+    out
+}
+
+priv fn push_router_view_dedup(mut out: Vec<RouterChannelView>, move v: RouterChannelView) {
+    for i in 0u64..out.len() {
+        if out[i].controller_pos == v.controller_pos
+            && out[i].index == v.index
+            && out[i].ch_type == v.ch_type
+            && out[i].published_name == v.published_name
+            && out[i].channel_name == v.channel_name
+        {
+            return
+        }
+    }
+    out.push(move v)
+}
+
+/// Appends local named channels connected to `w.routers[ri]`.
+pub fn collect_router_local_channels(
+    w: XNetWorld,
+    ri: u64,
+    only_published: bool,
+    wireless: bool,
+    filter_name: str,
+    filter_type: ChannelType,
+    mut out: Vec<RouterChannelView>,
+) {
+    if ri >= w.routers.len() { return }
+    let rpos: Pos3 = w.routers[ri].pos
+    for f in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(rpos, f)
+        let .Some(ki_u) = w.cable_by_pos.lookup(nb) else { continue }
+        let ki: u64 = ki_u.to_u64()
+        if !CableKind.is_connector(w.cables[ki].kind) || w.cables[ki].color == .Routing { continue }
+        if !CableNode.is_side_enabled(w.cables[ki], face_opposite(f)) { continue }
+        let .Some(ci) = controller_for_blob(w, w.cables[ki].blob_id) else { continue }
+        let cpos: Pos3 = w.controllers[ci].pos
+        for ch in 0u64..MAX_CHANNELS {
+            let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+            if ct == .None { continue }
+            let cname: str = w.controllers[ci].channels[ch].name.clone()
+            if cname.is_empty() { continue }
+            let pname: str = RouterNode.published_name(w.routers[ri], cpos, ch.to_u8())
+            if only_published && pname.is_empty() { continue }
+            if filter_type != .None && (ct != filter_type || pname != filter_name) { continue }
+            push_router_view_dedup(mut out, RouterChannelView {
+                channel_name: move cname,
+                published_name: move pname,
+                controller_pos: cpos,
+                index: ch.to_u8(),
+                ch_type: ct,
+                wireless: wireless,
+            })
+        }
+    }
+}
+
+/// Collects all remote published channels reachable from `w.routers[ri]` (wired routing + wireless).
+pub fn collect_router_remote_channels(w: XNetWorld, ri: u64) -> Vec<RouterChannelView> {
+    let out: Vec<RouterChannelView> = Vec.new<RouterChannelView>()
+    if ri >= w.routers.len() { return out }
+    let rbid: u32 = w.routers[ri].routing_blob_id
+    if rbid == 0u32 { return out }
+    let owner: Uuid128 = w.routers[ri].owner
+
+    // 1. Wired routers on the same routing blob.
+    let (rs, re) = BlobGraphCsr.router_span(w.graph, rbid)
+    for k in rs..re {
+        let ori: u64 = w.graph.router_indices[k].to_u64()
+        if ori == ri { continue }
+        collect_router_local_channels(w, ori, true, false, "", .None, mut out)
+    }
+
+    // 2. Wireless routers on the same routing blob.
+    let (ws, we) = BlobGraphCsr.wireless_span(w.graph, rbid)
+    for k in ws..we {
+        let lwi: u64 = w.graph.wireless_indices[k].to_u64()
+        if w.wireless_routers[lwi].error { continue }
+        for ei in 0u64..w.wireless.len() {
+            let e_owner: Uuid128 = w.wireless[ei].owner
+            if !Uuid128.is_zero(e_owner) && e_owner != owner { continue }
+            let rpos: Pos3 = w.wireless[ei].router_pos
+            if rpos == w.wireless_routers[lwi].pos { continue }
+            if rpos.dim == w.wireless_routers[lwi].pos.dim && w.wireless[ei].routing_blob_id == rbid { continue }
+            let .Some(rwi_u) = w.wr_by_pos.lookup(rpos) else { continue }
+            let rwi: u64 = rwi_u.to_u64()
+            if WirelessRouterNode.broadcast_owner(w.wireless_routers[rwi]) != e_owner { continue }
+            if !wireless_in_range(w.wireless_routers[lwi], w.wireless_routers[rwi]) { continue }
+            let rem_rbid: u32 = w.wireless_routers[rwi].routing_blob_id
+            if rem_rbid == 0u32 || rem_rbid != w.wireless[ei].routing_blob_id { continue }
+            let (rrs, rre) = BlobGraphCsr.router_span(w.graph, rem_rbid)
+            for rk in rrs..rre {
+                let ori: u64 = w.graph.router_indices[rk].to_u64()
+                collect_router_local_channels(w, ori, true, true, w.wireless[ei].name, w.wireless[ei].ch_type, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Validates XNet topology invariants for `/xnet check`, returning `(issues, summary)`.
+pub fn check_network_report(mut w: XNetWorld) -> (u32, str) {
+    ensure_topology(mut w)
+    let issues: u32 = 0u32
+    let err_ctrls: u32 = 0u32
+    let err_routers: u32 = 0u32
+    let err_wr: u32 = 0u32
+    for i in 0u64..w.cables.len() {
+        let p: Pos3 = w.cables[i].pos
+        if w.cable_by_pos.lookup(p) != .Some(i.to_u32()) { issues += 1u32 }
+        if w.cables[i].blob_id == 0u32 { issues += 1u32 }
+        if CableKind.is_connector(w.cables[i].kind) {
+            let cid: u32 = w.cables[i].consumer_id
+            if cid == 0u32 || w.cable_by_consumer.lookup(cid) != .Some(i.to_u32()) {
+                issues += 1u32
+            }
+        }
+    }
+    for i in 0u64..w.controllers.len() {
+        if w.ctrl_by_pos.lookup(w.controllers[i].pos) != .Some(i.to_u32()) { issues += 1u32 }
+        if w.controllers[i].error { err_ctrls += 1u32 }
+    }
+    for i in 0u64..w.routers.len() {
+        if w.router_by_pos.lookup(w.routers[i].pos) != .Some(i.to_u32()) { issues += 1u32 }
+        if w.routers[i].error { err_routers += 1u32 }
+    }
+    for i in 0u64..w.wireless_routers.len() {
+        if w.wr_by_pos.lookup(w.wireless_routers[i].pos) != .Some(i.to_u32()) { issues += 1u32 }
+        if w.wireless_routers[i].error { err_wr += 1u32 }
+    }
+    let msg: str = "XNet check: issues=${issues}, blobs=${w.graph.blob_ids.len()}, cables=${w.cables.len()}, controllers=${w.controllers.len()} (err=${err_ctrls}), routers=${w.routers.len()} (err=${err_routers}), wireless=${w.wireless_routers.len()} (err=${err_wr}), broadcasts=${w.wireless.len()}"
+    (issues, msg)
+}
+
+/// Formats a concise multi-line topology dump for `/xnet dump` (capped to 24 lines).
+pub fn dump_network_report(mut w: XNetWorld) -> Vec<str> {
+    ensure_topology(mut w)
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("XNet dump (topo v${w.graph.version}, wireless v${w.wireless_version}): ${w.graph.blob_ids.len()} blobs, ${w.cables.len()} cables")
+    for bi in 0u64..w.graph.blob_ids.len() {
+        if lines.len() >= 18u64 { break }
+        let bid: u32 = w.graph.blob_ids[bi]
+        let col: str = match CableColor.from_u8(w.graph.blob_color[bi]) { .Some(c) => CableColor.name(c), .None => "?" }
+        let (cs, ce) = BlobGraphCsr.consumer_span(w.graph, bid)
+        let (ks, ke) = BlobGraphCsr.ctrl_span(w.graph, bid)
+        let (rs, re) = BlobGraphCsr.router_span(w.graph, bid)
+        let (ws, we) = BlobGraphCsr.wireless_span(w.graph, bid)
+        lines.push("  blob #${bid} dim=${w.graph.blob_dim[bi]} color=${col} conn=${ce - cs} ctrl=${ke - ks} rtr=${re - rs} wr=${we - ws}")
+    }
+    for ci in 0u64..w.controllers.len() {
+        if lines.len() >= 24u64 { break }
+        let p: Pos3 = w.controllers[ci].pos
+        lines.push("  ctrl (${p.x},${p.y},${p.z}) net=${w.controllers[ci].network_id} blob=${w.controllers[ci].blob_id} rf=${w.controllers[ci].energy} colors=${w.controllers[ci].colors} err=${w.controllers[ci].error}")
+    }
+    lines
+}

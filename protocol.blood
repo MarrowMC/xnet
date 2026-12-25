@@ -1,0 +1,543 @@
+namespace xnet
+
+// Bounded, fail-closed binary wire protocol for `xnet:c2s` and `xnet:s2c`
+// plus a per-player server-side rate limiter.
+
+/// Magic word for `xnet:c2s` (`"XNC1"`).
+pub const C2S_MAGIC: u32 = 0x3143_4E58u32
+/// Magic word for `xnet:s2c` (`"XNS1"`).
+pub const S2C_MAGIC: u32 = 0x3153_4E58u32
+/// Protocol version.
+pub const PROTO_VERSION: u8 = 1u8
+/// Maximum C2S/S2C packet buffer size (`56 KiB`, safely under `CMD_MAX_PAYLOAD_BYTES`).
+pub const NET_BUF_BYTES: u64 = 57_344u64
+/// Maximum C2S packets accepted per player per server tick.
+pub const RATE_MAX_PER_TICK: u32 = 64u32
+
+/// Per-player per-tick token bucket.
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Tick of the current window.
+    pub tick: u64
+    /// Packets consumed in `tick`.
+    pub count: u32
+}
+
+/// Returns `true` and increments `rb` if a packet is allowed on `now_tick`.
+@budget(max_heap_allocs: 0)
+pub fn rate_allow(mut rb: RateBucket, now_tick: u64) -> bool {
+    if rb.tick != now_tick {
+        rb.tick = now_tick
+        rb.count = 0u32
+    }
+    if rb.count >= RATE_MAX_PER_TICK { return false }
+    rb.count += 1u32
+    true
+}
+
+/// Compact wire encoding of a `marrow.SlotAction`.
+@derive(Copy, Eq)
+pub struct WireSlotClick {
+    /// `0=PickupAll, 1=PickupHalf, 2=PlaceAll, 3=PlaceOne, 4=QuickMove, 5=HotbarSwap, 6=Drop, 7=PickupAllMatching, 8=Clone`.
+    pub kind: u8
+    /// Hotbar slot (`0..=8`) for `5`, `full_stack` (`0|1`) for `6`, else `0`.
+    pub arg: u8
+}
+
+/// Converts a `marrow.SlotAction` to `WireSlotClick`.
+@budget(max_heap_allocs: 0)
+pub fn WireSlotClick.from_slot_action(a: marrow.SlotAction) -> Option<WireSlotClick> {
+    match a {
+        .PickupAll => .Some(WireSlotClick { kind: 0u8, arg: 0u8 }),
+        .PickupHalf => .Some(WireSlotClick { kind: 1u8, arg: 0u8 }),
+        .PlaceAll => .Some(WireSlotClick { kind: 2u8, arg: 0u8 }),
+        .PlaceOne => .Some(WireSlotClick { kind: 3u8, arg: 0u8 }),
+        .QuickMove => .Some(WireSlotClick { kind: 4u8, arg: 0u8 }),
+        .HotbarSwap { bar_slot } => if bar_slot <= 8u8 { .Some(WireSlotClick { kind: 5u8, arg: bar_slot }) } else { .None },
+        .Drop { full_stack } => .Some(WireSlotClick { kind: 6u8, arg: if full_stack { 1u8 } else { 0u8 } }),
+        .PickupAllMatching => .Some(WireSlotClick { kind: 7u8, arg: 0u8 }),
+        .Clone => .Some(WireSlotClick { kind: 8u8, arg: 0u8 }),
+        _ => .None,
+    }
+}
+
+/// Validates a decoded `WireSlotClick`.
+@budget(max_heap_allocs: 0)
+pub fn WireSlotClick.is_valid(c: WireSlotClick) -> bool {
+    if c.kind == 5u8 { c.arg <= 8u8 }
+    else if c.kind == 6u8 { c.arg <= 1u8 }
+    else if c.kind <= 8u8 { c.arg == 0u8 }
+    else { false }
+}
+
+/// Client-to-server action body (all server-validated against active session, reach, dim, and alive state).
+pub enum C2sBody {
+    /// Close the active server-backed screen (refunding any carried stack).
+    CloseScreen
+    /// Click a player inventory slot (`0..=35`).
+    PlayerSlot { slot: u16, click: WireSlotClick }
+    /// Click one of the Controller's 4 indexed `Filter Module` slots (`0..=3`).
+    CtrlFilterSlot { slot: u8, click: WireSlotClick }
+    /// Create a channel of `ch_type` at index `0..=7`.
+    CreateChannel { channel: u8, ch_type: ChannelType }
+    /// Remove channel `0..=7`.
+    RemoveChannel { channel: u8 }
+    /// Update channel `0..=7` `enabled`, `mode`, and `name`.
+    UpdateChannel { channel: u8, enabled: bool, mode: ChannelMode, name: str }
+    /// Create a default connector endpoint on `(channel, sp)`.
+    CreateConnector { channel: u8, sp: SidedPos }
+    /// Remove a connector endpoint on `(channel, sp)`.
+    RemoveConnector { channel: u8, sp: SidedPos }
+    /// Update a connector endpoint's settings (server re-sanitizes against `advanced` and `config`).
+    UpdateConnector { channel: u8, sp: SidedPos, entry: ConnEntry }
+    /// Set/clear a ghost filter slot on the selected connector from the player's carried stack (`clear=true` clears).
+    /// `slot`: `0..=17` for Item, `0` for Fluid, `0..=3` for Logic sensor.
+    SetConnGhost { channel: u8, sp: SidedPos, slot: u8, clear: bool }
+    /// Request JSON copy of a connector to the client clipboard.
+    CopyConnector { channel: u8, sp: SidedPos }
+    /// Request JSON copy of a whole channel to the client clipboard.
+    CopyChannel { channel: u8 }
+    /// Paste connector JSON onto `(channel, sp)`.
+    PasteConnector { channel: u8, sp: SidedPos, json: str }
+    /// Paste whole-channel JSON onto `channel`.
+    PasteChannel { channel: u8, json: str }
+    /// Update a Router's published name for `(ctrl_pos, channel)`.
+    RouterSetPublish { ctrl_pos: Pos3, channel: u8, name: str }
+    /// Toggle a Wireless Router's `public_access` flag.
+    WirelessSetPublic { public_access: bool }
+    /// Set a Connector's custom display name.
+    ConnectorSetName { name: str }
+    /// Enable/disable one of a Connector's 6 faces (`0..=5`).
+    ConnectorSetSide { face: u8, enabled: bool }
+    /// Set/clear one of the 30 ghost slots in the open `xnet:filter_module` from carried stack.
+    FilterModGhost { slot: u8, clear: bool }
+    /// Update `blacklist/damage/components/mod_mode` flags on the open `xnet:filter_module`.
+    FilterModFlags { blacklist: bool, damage: bool, components: bool, mod_mode: bool }
+    /// Add or remove a tag ID on the open `xnet:filter_module`.
+    FilterModTag { add: bool, tag: str }
+    /// Request client-side 5-second highlight of a connected block (and close Controller screen).
+    HighlightBlock { pos: Pos3 }
+    /// Apply updated `XNetConfig` (server checks singleplayer/op or local config).
+    SaveConfig { cfg_vals: [i64; 20], show_non_facaded: bool, unsided_csv: str }
+}
+
+/// Framed C2S packet bound to `(screen_id, screen_rev)`.
+pub struct C2sPacket {
+    /// Active screen ID.
+    pub screen_id: u16
+    /// Active screen revision (prevents stale-screen replay).
+    pub screen_rev: u32
+    /// Action payload.
+    pub body: C2sBody
+}
+
+/// Encodes a `C2sPacket` into bytes.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(C2S_MAGIC)
+    b.push_byte(PROTO_VERSION)
+    b.push_u16_le(pkt.screen_id)
+    b.push_u32_le(pkt.screen_rev)
+    match pkt.body {
+        .CloseScreen => { b.push_byte(1u8) },
+        .PlayerSlot { slot, click } => {
+            b.push_byte(2u8)
+            b.push_u16_le(slot)
+            b.push_byte(click.kind)
+            b.push_byte(click.arg)
+        },
+        .CtrlFilterSlot { slot, click } => {
+            b.push_byte(3u8)
+            b.push_byte(slot)
+            b.push_byte(click.kind)
+            b.push_byte(click.arg)
+        },
+        .CreateChannel { channel, ch_type } => {
+            b.push_byte(4u8)
+            b.push_byte(channel)
+            b.push_byte(ChannelType.to_u8(ch_type))
+        },
+        .RemoveChannel { channel } => {
+            b.push_byte(5u8)
+            b.push_byte(channel)
+        },
+        .UpdateChannel { channel, enabled, mode, name } => {
+            b.push_byte(6u8)
+            b.push_byte(channel)
+            b.push_byte(if enabled { 1u8 } else { 0u8 })
+            b.push_byte(ChannelMode.to_u8(mode))
+            wr_str(mut b, name, MAX_NAME_BYTES)
+        },
+        .CreateConnector { channel, sp } => {
+            b.push_byte(7u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+        },
+        .RemoveConnector { channel, sp } => {
+            b.push_byte(8u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+        },
+        .UpdateConnector { channel, sp, entry } => {
+            b.push_byte(9u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+            wr_conn_entry(mut b, entry)
+        },
+        .SetConnGhost { channel, sp, slot, clear } => {
+            b.push_byte(10u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+            b.push_byte(slot)
+            b.push_byte(if clear { 1u8 } else { 0u8 })
+        },
+        .CopyConnector { channel, sp } => {
+            b.push_byte(11u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+        },
+        .CopyChannel { channel } => {
+            b.push_byte(12u8)
+            b.push_byte(channel)
+        },
+        .PasteConnector { channel, sp, json } => {
+            b.push_byte(13u8)
+            b.push_byte(channel)
+            wr_pos3(mut b, sp.pos)
+            b.push_byte(sp.side)
+            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+        },
+        .PasteChannel { channel, json } => {
+            b.push_byte(14u8)
+            b.push_byte(channel)
+            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+        },
+        .RouterSetPublish { ctrl_pos, channel, name } => {
+            b.push_byte(15u8)
+            wr_pos3(mut b, ctrl_pos)
+            b.push_byte(channel)
+            wr_str(mut b, name, MAX_NAME_BYTES)
+        },
+        .WirelessSetPublic { public_access } => {
+            b.push_byte(16u8)
+            b.push_byte(if public_access { 1u8 } else { 0u8 })
+        },
+        .ConnectorSetName { name } => {
+            b.push_byte(17u8)
+            wr_str(mut b, name, MAX_NAME_BYTES)
+        },
+        .ConnectorSetSide { face, enabled } => {
+            b.push_byte(18u8)
+            b.push_byte(face)
+            b.push_byte(if enabled { 1u8 } else { 0u8 })
+        },
+        .FilterModGhost { slot, clear } => {
+            b.push_byte(19u8)
+            b.push_byte(slot)
+            b.push_byte(if clear { 1u8 } else { 0u8 })
+        },
+        .FilterModFlags { blacklist, damage, components, mod_mode } => {
+            b.push_byte(20u8)
+            let fl: u8 = (if blacklist { 1u8 } else { 0u8 })
+                | (if damage { 2u8 } else { 0u8 })
+                | (if components { 4u8 } else { 0u8 })
+                | (if mod_mode { 8u8 } else { 0u8 })
+            b.push_byte(fl)
+        },
+        .FilterModTag { add, tag } => {
+            b.push_byte(21u8)
+            b.push_byte(if add { 1u8 } else { 0u8 })
+            wr_str(mut b, tag, MAX_ID_BYTES)
+        },
+        .HighlightBlock { pos } => {
+            b.push_byte(22u8)
+            wr_pos3(mut b, pos)
+        },
+        .SaveConfig { cfg_vals, show_non_facaded, unsided_csv } => {
+            b.push_byte(23u8)
+            for i in 0u64..20u64 { wr_i64(mut b, cfg_vals[i]) }
+            b.push_byte(if show_non_facaded { 1u8 } else { 0u8 })
+            wr_str(mut b, unsided_csv, 2048u64)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rd_sided_pos(src: [u8], mut c: BinCursor) -> Option<SidedPos> {
+    let .Some(p) = rd_pos3(src, mut c) else { return .None }
+    let .Some(s) = rd_u8(src, mut c) else { return .None }
+    if s >= 6u8 { return .None }
+    .Some(SidedPos { pos: p, side: s })
+}
+
+/// Decodes a `C2sPacket` strictly fail-closed (rejects trailing bytes, bad magic/version, out-of-range fields).
+pub fn decode_c2s(src: [u8]) -> Option<C2sPacket> {
+    if src.len() < 12u64 || src.len() > NET_BUF_BYTES { return .None }
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(mag) = rd_u32(src, mut c) else { return .None }
+    if mag != C2S_MAGIC { return .None }
+    let .Some(ver) = rd_u8(src, mut c) else { return .None }
+    if ver != PROTO_VERSION { return .None }
+    let .Some(sid) = rd_u16(src, mut c) else { return .None }
+    let .Some(rev) = rd_u32(src, mut c) else { return .None }
+    let .Some(op) = rd_u8(src, mut c) else { return .None }
+
+    let body: C2sBody = if op == 1u8 {
+        .CloseScreen
+    } else if op == 2u8 {
+        let .Some(sl) = rd_u16(src, mut c) else { return .None }
+        let .Some(ck) = rd_u8(src, mut c) else { return .None }
+        let .Some(ca) = rd_u8(src, mut c) else { return .None }
+        let clk: WireSlotClick = WireSlotClick { kind: ck, arg: ca }
+        if sl >= 36u16 || !WireSlotClick.is_valid(clk) { return .None }
+        .PlayerSlot { slot: sl, click: clk }
+    } else if op == 3u8 {
+        let .Some(sl) = rd_u8(src, mut c) else { return .None }
+        let .Some(ck) = rd_u8(src, mut c) else { return .None }
+        let .Some(ca) = rd_u8(src, mut c) else { return .None }
+        let clk: WireSlotClick = WireSlotClick { kind: ck, arg: ca }
+        if sl >= 4u8 || !WireSlotClick.is_valid(clk) { return .None }
+        .CtrlFilterSlot { slot: sl, click: clk }
+    } else if op == 4u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(tu) = rd_u8(src, mut c) else { return .None }
+        let .Some(ct) = ChannelType.from_u8(tu) else { return .None }
+        if ch >= 8u8 || ct == .None { return .None }
+        .CreateChannel { channel: ch, ch_type: ct }
+    } else if op == 5u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .RemoveChannel { channel: ch }
+    } else if op == 6u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(en) = rd_bool(src, mut c) else { return .None }
+        let .Some(mu) = rd_u8(src, mut c) else { return .None }
+        let .Some(mode) = ChannelMode.from_u8(mu) else { return .None }
+        let .Some(nm) = rd_str(src, mut c, MAX_NAME_BYTES) else { return .None }
+        if ch >= 8u8 { return .None }
+        .UpdateChannel { channel: ch, enabled: en, mode: mode, name: move nm }
+    } else if op == 7u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .CreateConnector { channel: ch, sp: sp }
+    } else if op == 8u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .RemoveConnector { channel: ch, sp: sp }
+    } else if op == 9u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        let .Some(e) = rd_conn_entry(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .UpdateConnector { channel: ch, sp: sp, entry: e }
+    } else if op == 10u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        let .Some(sl) = rd_u8(src, mut c) else { return .None }
+        let .Some(cl) = rd_bool(src, mut c) else { return .None }
+        if ch >= 8u8 || sl >= 18u8 { return .None }
+        .SetConnGhost { channel: ch, sp: sp, slot: sl, clear: cl }
+    } else if op == 11u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .CopyConnector { channel: ch, sp: sp }
+    } else if op == 12u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        if ch >= 8u8 { return .None }
+        .CopyChannel { channel: ch }
+    } else if op == 13u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(sp) = rd_sided_pos(src, mut c) else { return .None }
+        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        if ch >= 8u8 { return .None }
+        .PasteConnector { channel: ch, sp: sp, json: move js }
+    } else if op == 14u8 {
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        if ch >= 8u8 { return .None }
+        .PasteChannel { channel: ch, json: move js }
+    } else if op == 15u8 {
+        let .Some(cp) = rd_pos3(src, mut c) else { return .None }
+        let .Some(ch) = rd_u8(src, mut c) else { return .None }
+        let .Some(nm) = rd_str(src, mut c, MAX_NAME_BYTES) else { return .None }
+        if ch >= 8u8 { return .None }
+        .RouterSetPublish { ctrl_pos: cp, channel: ch, name: move nm }
+    } else if op == 16u8 {
+        let .Some(pa) = rd_bool(src, mut c) else { return .None }
+        .WirelessSetPublic { public_access: pa }
+    } else if op == 17u8 {
+        let .Some(nm) = rd_str(src, mut c, MAX_NAME_BYTES) else { return .None }
+        .ConnectorSetName { name: move nm }
+    } else if op == 18u8 {
+        let .Some(f) = rd_u8(src, mut c) else { return .None }
+        let .Some(en) = rd_bool(src, mut c) else { return .None }
+        if f >= 6u8 { return .None }
+        .ConnectorSetSide { face: f, enabled: en }
+    } else if op == 19u8 {
+        let .Some(sl) = rd_u8(src, mut c) else { return .None }
+        let .Some(cl) = rd_bool(src, mut c) else { return .None }
+        if sl >= 30u8 { return .None }
+        .FilterModGhost { slot: sl, clear: cl }
+    } else if op == 20u8 {
+        let .Some(fl) = rd_u8(src, mut c) else { return .None }
+        if (fl & 0xF0u8) != 0u8 { return .None }
+        .FilterModFlags {
+            blacklist: (fl & 1u8) != 0u8,
+            damage: (fl & 2u8) != 0u8,
+            components: (fl & 4u8) != 0u8,
+            mod_mode: (fl & 8u8) != 0u8,
+        }
+    } else if op == 21u8 {
+        let .Some(add) = rd_bool(src, mut c) else { return .None }
+        let .Some(tg) = rd_str(src, mut c, MAX_ID_BYTES) else { return .None }
+        .FilterModTag { add: add, tag: move tg }
+    } else if op == 22u8 {
+        let .Some(p) = rd_pos3(src, mut c) else { return .None }
+        .HighlightBlock { pos: p }
+    } else if op == 23u8 {
+        let vals: [i64; 20] = [0i64; 20]
+        for i in 0u64..20u64 {
+            let .Some(v) = rd_i64(src, mut c) else { return .None }
+            vals[i] = v
+        }
+        let .Some(snf) = rd_bool(src, mut c) else { return .None }
+        let .Some(csv) = rd_str(src, mut c, 2048u64) else { return .None }
+        .SaveConfig { cfg_vals: vals, show_non_facaded: snf, unsided_csv: move csv }
+    } else {
+        return .None
+    }
+
+    if c.pos != src.len() { return .None }
+    .Some(C2sPacket { screen_id: sid, screen_rev: rev, body: move body })
+}
+
+/// Packs the 20 integer `XNetConfig` fields into a fixed array for `SaveConfig`.
+@budget(max_heap_allocs: 0)
+pub fn pack_config_vals(c: XNetConfig) -> [i64; 20] {
+    [
+        c.controller_max_rf, c.controller_rf_per_tick,
+        c.wireless_router_max_rf, c.wireless_router_rf_per_tick,
+        c.wireless1_rf_per_channel, c.wireless2_rf_per_channel, c.wireless_inf_rf_per_channel,
+        c.max_rf_connector, c.max_rf_advanced_connector,
+        c.max_rf_rate_normal, c.max_rf_rate_advanced,
+        c.max_fluid_rate_normal, c.max_fluid_rate_advanced,
+        c.max_published_channels, c.controller_max_paste,
+        c.controller_rft, c.controller_channel_rft, c.controller_operation_rft,
+        c.antenna_tier1_range, c.antenna_tier2_range,
+    ]
+}
+
+/// Unpacks and clamps a `SaveConfig` array into `c`.
+pub fn apply_config_vals(mut c: XNetConfig, v: [i64; 20], show_non_facaded: bool, csv: str) {
+    c.controller_max_rf = v[0u64]
+    c.controller_rf_per_tick = v[1u64]
+    c.wireless_router_max_rf = v[2u64]
+    c.wireless_router_rf_per_tick = v[3u64]
+    c.wireless1_rf_per_channel = v[4u64]
+    c.wireless2_rf_per_channel = v[5u64]
+    c.wireless_inf_rf_per_channel = v[6u64]
+    c.max_rf_connector = v[7u64]
+    c.max_rf_advanced_connector = v[8u64]
+    c.max_rf_rate_normal = v[9u64]
+    c.max_rf_rate_advanced = v[10u64]
+    c.max_fluid_rate_normal = v[11u64]
+    c.max_fluid_rate_advanced = v[12u64]
+    c.max_published_channels = v[13u64]
+    c.controller_max_paste = v[14u64]
+    c.controller_rft = v[15u64]
+    c.controller_channel_rft = v[16u64]
+    c.controller_operation_rft = v[17u64]
+    c.antenna_tier1_range = v[18u64]
+    c.antenna_tier2_range = v[19u64]
+    c.show_non_facaded_while_sneaking = show_non_facaded
+    c.unsided_blocks = parse_unsided_csv(csv)
+    XNetConfig.clamp_all(mut c)
+}
+
+/// Server-to-client message (matching upstream `PacketJsonToClipboard`, `PacketControllerError`, plus mimic sync).
+pub enum S2cPacket {
+    /// Set (`state_name != ""`) or clear (`state_name == ""`) a `Gpu.set_block_mimic` override.
+    MimicSet { pos: Pos3, state_name: str }
+    /// Clear all client mimic overrides before a full resync.
+    MimicClearAll
+    /// Copy JSON to client clipboard (`PacketJsonToClipboard`).
+    JsonToClipboard { json: str }
+    /// Display a modal message/error in `GuiController` (`PacketControllerError`).
+    ControllerMsg { text: str, is_error: bool }
+    /// Highlight `pos` in-world for 5 seconds (100 client ticks).
+    Highlight { pos: Pos3 }
+    /// Open the local `GuiConfig` screen (from `/xnet config`).
+    OpenConfig
+}
+
+/// Encodes an `S2cPacket`.
+pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(S2C_MAGIC)
+    b.push_byte(PROTO_VERSION)
+    match pkt {
+        .MimicSet { pos, state_name } => {
+            b.push_byte(1u8)
+            wr_pos3(mut b, pos)
+            wr_str(mut b, state_name, MAX_MIMIC_BYTES)
+        },
+        .MimicClearAll => { b.push_byte(2u8) },
+        .JsonToClipboard { json } => {
+            b.push_byte(3u8)
+            wr_str(mut b, json, MAX_PASTE_JSON_BYTES)
+        },
+        .ControllerMsg { text, is_error } => {
+            b.push_byte(4u8)
+            b.push_byte(if is_error { 1u8 } else { 0u8 })
+            wr_str(mut b, text, 256u64)
+        },
+        .Highlight { pos } => {
+            b.push_byte(5u8)
+            wr_pos3(mut b, pos)
+        },
+        .OpenConfig => { b.push_byte(6u8) },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an `S2cPacket` strictly fail-closed.
+pub fn decode_s2c(src: [u8]) -> Option<S2cPacket> {
+    if src.len() < 6u64 || src.len() > NET_BUF_BYTES { return .None }
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(mag) = rd_u32(src, mut c) else { return .None }
+    if mag != S2C_MAGIC { return .None }
+    let .Some(ver) = rd_u8(src, mut c) else { return .None }
+    if ver != PROTO_VERSION { return .None }
+    let .Some(op) = rd_u8(src, mut c) else { return .None }
+    let pkt: S2cPacket = if op == 1u8 {
+        let .Some(p) = rd_pos3(src, mut c) else { return .None }
+        let .Some(sn) = rd_str(src, mut c, MAX_MIMIC_BYTES) else { return .None }
+        .MimicSet { pos: p, state_name: move sn }
+    } else if op == 2u8 {
+        .MimicClearAll
+    } else if op == 3u8 {
+        let .Some(js) = rd_str(src, mut c, MAX_PASTE_JSON_BYTES) else { return .None }
+        .JsonToClipboard { json: move js }
+    } else if op == 4u8 {
+        let .Some(ie) = rd_bool(src, mut c) else { return .None }
+        let .Some(tx) = rd_str(src, mut c, 256u64) else { return .None }
+        .ControllerMsg { text: move tx, is_error: ie }
+    } else if op == 5u8 {
+        let .Some(p) = rd_pos3(src, mut c) else { return .None }
+        .Highlight { pos: p }
+    } else if op == 6u8 {
+        .OpenConfig
+    } else {
+        return .None
+    }
+    if c.pos != src.len() { return .None }
+    .Some(move pkt)
+}

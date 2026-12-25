@@ -1,0 +1,298 @@
+namespace xnet
+
+// Server-authoritative, strictly conserving player inventory & Controller 4-slot
+// Filter Module click handlers (LMB, RMB split, shift-click, double-click gather,
+// hotbar swap, drop, locked-slot guard, and carried-stack refund).
+
+/// Snapshot of a player's 41 mirrored inventory slots plus server-held carried cursor stack.
+pub struct PlayerInv {
+    /// Slots `0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand.
+    pub slots: [ItemStack; 41]
+    /// Server-authoritative carried cursor stack.
+    pub carried: ItemStack
+    /// Bitmask of slots mutated and awaiting `WorldWrite.set_player_slot`.
+    pub dirty_mask: u64
+}
+
+/// Returns an empty `PlayerInv`.
+pub fn PlayerInv.empty() -> PlayerInv {
+    PlayerInv {
+        slots: [ItemStack.empty(); 41],
+        carried: ItemStack.empty(),
+        dirty_mask: 0u64,
+    }
+}
+
+priv fn set_inv_slot(mut inv: PlayerInv, idx: u64, st: ItemStack) {
+    if idx >= PLAYER_INV_SLOTS { return }
+    let norm: ItemStack = if ItemStack.is_empty(st) { ItemStack.empty() } else { st }
+    if inv.slots[idx] != norm {
+        inv.slots[idx] = norm
+        inv.dirty_mask = inv.dirty_mask | (1u64 << idx)
+    }
+}
+
+/// Inserts as much of `st` as possible into player slots `0..36` (skipping `locked_slot`). Returns leftover.
+pub fn insert_into_player_inv(mut inv: PlayerInv, cat: ItemCatalog, locked_slot: u16, st: ItemStack, hotbar_first: bool) -> ItemStack {
+    if ItemStack.is_empty(st) || !ItemKey.is_valid(st.key) { return ItemStack.empty() }
+    let ms: i64 = ItemCatalog.max_stack(cat, st.key.hash)
+    let rem: i64 = st.count
+    // Pass 1: merge into existing matching stacks.
+    for pass in 0u64..2u64 {
+        let lo: u64 = if (pass == 0u64) == hotbar_first { 0u64 } else { 9u64 }
+        let hi: u64 = if (pass == 0u64) == hotbar_first { 9u64 } else { 36u64 }
+        for i in lo..hi {
+            if rem <= 0i64 { break }
+            if i == locked_slot.to_u64() { continue }
+            let cur: ItemStack = inv.slots[i]
+            if ItemStack.same_item_and_meta(cur, st) && cur.count < ms {
+                let add: i64 = std.num.min(rem, ms - cur.count)
+                set_inv_slot(mut inv, i, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count + add))
+                rem -= add
+            }
+        }
+    }
+    // Pass 2: empty slots.
+    for pass in 0u64..2u64 {
+        let lo: u64 = if (pass == 0u64) == hotbar_first { 0u64 } else { 9u64 }
+        let hi: u64 = if (pass == 0u64) == hotbar_first { 9u64 } else { 36u64 }
+        for i in lo..hi {
+            if rem <= 0i64 { break }
+            if i == locked_slot.to_u64() { continue }
+            if ItemStack.is_empty(inv.slots[i]) {
+                let add: i64 = std.num.min(rem, ms)
+                set_inv_slot(mut inv, i, ItemStack.new(st.key.hash, st.key.meta_id, add))
+                rem -= add
+            }
+        }
+    }
+    if rem <= 0i64 { ItemStack.empty() } else { ItemStack.new(st.key.hash, st.key.meta_id, rem) }
+}
+
+/// Refunds `inv.carried` into `inv.slots` and drops any overflow via `XnWrite.drop_overflow`.
+pub fn refund_carried(mut inv: PlayerInv, cat: ItemCatalog, locked_slot: u16, drop_pos: Pos3) needs { XnWrite } {
+    if ItemStack.is_empty(inv.carried) { return }
+    let c: ItemStack = inv.carried
+    inv.carried = ItemStack.empty()
+    let left: ItemStack = insert_into_player_inv(mut inv, cat, locked_slot, c, true)
+    if !ItemStack.is_empty(left) {
+        XnWrite.drop_overflow(drop_pos, left)
+    }
+}
+
+/// Applies a standard LMB/RMB/drop/swap/gather click to a single player inventory slot (`0..=35`).
+/// When `ctrl_filters` is `.Some`, shift-clicking a `xnet:filter_module` moves it into an empty filter slot.
+/// Returns any stack dropped to the world.
+pub fn apply_player_slot_click(
+    mut inv: PlayerInv,
+    cat: ItemCatalog,
+    slot: u16,
+    click: WireSlotClick,
+    locked_slot: u16,
+    creative: bool,
+    mut filter_slots: [ItemStack; 4],
+    has_ctrl_filters: bool,
+) -> (ItemStack, bool) {
+    if slot >= 36u16 || slot == locked_slot { return (ItemStack.empty(), false) }
+    let si: u64 = slot.to_u64()
+    let cur: ItemStack = inv.slots[si]
+    let car: ItemStack = inv.carried
+    let fm_changed: bool = false
+
+    if click.kind == 0u8 || click.kind == 2u8 {
+        // LMB: pickup all / place all / merge / swap.
+        if ItemStack.is_empty(car) {
+            if !ItemStack.is_empty(cur) {
+                inv.carried = cur
+                set_inv_slot(mut inv, si, ItemStack.empty())
+            }
+        } else if ItemStack.is_empty(cur) {
+            set_inv_slot(mut inv, si, car)
+            inv.carried = ItemStack.empty()
+        } else if ItemStack.same_item_and_meta(cur, car) {
+            let ms: i64 = ItemCatalog.max_stack(cat, cur.key.hash)
+            let room: i64 = if ms > cur.count { ms - cur.count } else { 0i64 }
+            let add: i64 = std.num.min(room, car.count)
+            if add > 0i64 {
+                set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count + add))
+                inv.carried = ItemStack.new(car.key.hash, car.key.meta_id, car.count - add)
+            }
+        } else {
+            set_inv_slot(mut inv, si, car)
+            inv.carried = cur
+        }
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 1u8 || click.kind == 3u8 {
+        // RMB: pickup half / place one / swap.
+        if ItemStack.is_empty(car) {
+            if !ItemStack.is_empty(cur) {
+                let take: i64 = (cur.count + 1i64) / 2i64
+                inv.carried = ItemStack.new(cur.key.hash, cur.key.meta_id, take)
+                set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count - take))
+            }
+        } else if ItemStack.is_empty(cur) {
+            set_inv_slot(mut inv, si, ItemStack.new(car.key.hash, car.key.meta_id, 1i64))
+            inv.carried = ItemStack.new(car.key.hash, car.key.meta_id, car.count - 1i64)
+        } else if ItemStack.same_item_and_meta(cur, car) {
+            let ms: i64 = ItemCatalog.max_stack(cat, cur.key.hash)
+            if cur.count < ms {
+                set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count + 1i64))
+                inv.carried = ItemStack.new(car.key.hash, car.key.meta_id, car.count - 1i64)
+            }
+        } else {
+            set_inv_slot(mut inv, si, car)
+            inv.carried = cur
+        }
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 4u8 {
+        // Shift-click (QuickMove).
+        if ItemStack.is_empty(cur) { return (ItemStack.empty(), false) }
+        if has_ctrl_filters && cur.key.hash == xn_hash(ITM_FILTER_MODULE) {
+            for fi in 0u64..CTRL_FILTER_SLOTS {
+                if ItemStack.is_empty(filter_slots[fi]) {
+                    filter_slots[fi] = ItemStack.new(cur.key.hash, cur.key.meta_id, 1i64)
+                    set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count - 1i64))
+                    fm_changed = true
+                    return (ItemStack.empty(), fm_changed)
+                }
+            }
+        }
+        // Move between hotbar (0..9) and main (9..36).
+        let lo: u64 = if si < 9u64 { 9u64 } else { 0u64 }
+        let hi: u64 = if si < 9u64 { 36u64 } else { 9u64 }
+        let ms: i64 = ItemCatalog.max_stack(cat, cur.key.hash)
+        let rem: i64 = cur.count
+        for i in lo..hi {
+            if rem <= 0i64 { break }
+            if i == locked_slot.to_u64() { continue }
+            let d: ItemStack = inv.slots[i]
+            if ItemStack.same_item_and_meta(d, cur) && d.count < ms {
+                let add: i64 = std.num.min(rem, ms - d.count)
+                set_inv_slot(mut inv, i, ItemStack.new(d.key.hash, d.key.meta_id, d.count + add))
+                rem -= add
+            }
+        }
+        for i in lo..hi {
+            if rem <= 0i64 { break }
+            if i == locked_slot.to_u64() { continue }
+            if ItemStack.is_empty(inv.slots[i]) {
+                let add: i64 = std.num.min(rem, ms)
+                set_inv_slot(mut inv, i, ItemStack.new(cur.key.hash, cur.key.meta_id, add))
+                rem -= add
+            }
+        }
+        set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, rem))
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 5u8 {
+        // Hotbar swap (number key 1..9).
+        let bi: u64 = click.arg.to_u64()
+        if bi >= 9u64 || bi == si || bi == locked_slot.to_u64() { return (ItemStack.empty(), false) }
+        let other: ItemStack = inv.slots[bi]
+        set_inv_slot(mut inv, si, other)
+        set_inv_slot(mut inv, bi, cur)
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 6u8 {
+        // Drop (Q / Ctrl+Q).
+        if ItemStack.is_empty(cur) { return (ItemStack.empty(), false) }
+        let take: i64 = if click.arg == 1u8 { cur.count } else { 1i64 }
+        set_inv_slot(mut inv, si, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count - take))
+        return (ItemStack.new(cur.key.hash, cur.key.meta_id, take), false)
+    }
+    if click.kind == 7u8 {
+        // Double-click PickupAllMatching (also handles rapid merge-then-pickup when carried is empty!).
+        if ItemStack.is_empty(car) {
+            if !ItemStack.is_empty(cur) {
+                inv.carried = cur
+                set_inv_slot(mut inv, si, ItemStack.empty())
+            }
+            return (ItemStack.empty(), false)
+        }
+        let ms: i64 = ItemCatalog.max_stack(cat, car.key.hash)
+        let have: i64 = car.count
+        for i in 0u64..36u64 {
+            if have >= ms { break }
+            if i == locked_slot.to_u64() { continue }
+            let d: ItemStack = inv.slots[i]
+            if ItemStack.same_item_and_meta(d, car) {
+                let take: i64 = std.num.min(ms - have, d.count)
+                set_inv_slot(mut inv, i, ItemStack.new(d.key.hash, d.key.meta_id, d.count - take))
+                have += take
+            }
+        }
+        inv.carried = ItemStack.new(car.key.hash, car.key.meta_id, have)
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 8u8 && creative && ItemStack.is_empty(car) && !ItemStack.is_empty(cur) {
+        let ms: i64 = ItemCatalog.max_stack(cat, cur.key.hash)
+        inv.carried = ItemStack.new(cur.key.hash, cur.key.meta_id, ms)
+    }
+    (ItemStack.empty(), false)
+}
+
+/// Applies a click to one of the Controller's 4 indexed `xnet:filter_module` slots (`0..=3`).
+/// Only `xnet:filter_module` (max stack 1) is accepted. Returns `(dropped, changed)`.
+pub fn apply_ctrl_filter_slot_click(
+    mut inv: PlayerInv,
+    cat: ItemCatalog,
+    mut filter_slots: [ItemStack; 4],
+    slot: u8,
+    click: WireSlotClick,
+) -> (ItemStack, bool) {
+    if slot >= 4u8 { return (ItemStack.empty(), false) }
+    let fi: u64 = slot.to_u64()
+    let cur: ItemStack = filter_slots[fi]
+    let car: ItemStack = inv.carried
+    let fm_h: u64 = xn_hash(ITM_FILTER_MODULE)
+
+    if click.kind == 4u8 {
+        if ItemStack.is_empty(cur) { return (ItemStack.empty(), false) }
+        let left: ItemStack = insert_into_player_inv(mut inv, cat, NO_SLOT, cur, true)
+        if ItemStack.is_empty(left) {
+            filter_slots[fi] = ItemStack.empty()
+            return (ItemStack.empty(), true)
+        }
+        return (ItemStack.empty(), false)
+    }
+    if click.kind == 6u8 {
+        if ItemStack.is_empty(cur) { return (ItemStack.empty(), false) }
+        filter_slots[fi] = ItemStack.empty()
+        return (cur, true)
+    }
+    if click.kind == 5u8 {
+        let bi: u64 = click.arg.to_u64()
+        if bi >= 9u64 { return (ItemStack.empty(), false) }
+        let hb: ItemStack = inv.slots[bi]
+        if !ItemStack.is_empty(hb) && (hb.key.hash != fm_h || hb.count != 1i64) {
+            return (ItemStack.empty(), false)
+        }
+        filter_slots[fi] = hb
+        set_inv_slot(mut inv, bi, cur)
+        return (ItemStack.empty(), true)
+    }
+    if click.kind <= 3u8 || click.kind == 7u8 {
+        if ItemStack.is_empty(car) {
+            if !ItemStack.is_empty(cur) {
+                inv.carried = cur
+                filter_slots[fi] = ItemStack.empty()
+                return (ItemStack.empty(), true)
+            }
+            return (ItemStack.empty(), false)
+        }
+        if car.key.hash != fm_h { return (ItemStack.empty(), false) }
+        if ItemStack.is_empty(cur) {
+            filter_slots[fi] = ItemStack.new(car.key.hash, car.key.meta_id, 1i64)
+            inv.carried = ItemStack.new(car.key.hash, car.key.meta_id, car.count - 1i64)
+            return (ItemStack.empty(), true)
+        }
+        if car.count == 1i64 {
+            filter_slots[fi] = car
+            inv.carried = cur
+            return (ItemStack.empty(), true)
+        }
+    }
+    (ItemStack.empty(), false)
+}

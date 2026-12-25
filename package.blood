@@ -1,0 +1,19 @@
+Package {
+    name: "xnet"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "text", caps: [] },
+        Dep { name: "theme", caps: [] },
+        Dep { name: "ui", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "mesh", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "component", caps: [] },
+        Dep { name: "net", caps: [] },
+        Dep { name: "marrow", caps: [] },
+    ]
+}

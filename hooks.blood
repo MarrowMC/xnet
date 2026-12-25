@@ -1,0 +1,2681 @@
+namespace xnet
+
+// Marrow lifecycle hooks, `LiveXnRead` / `LiveXnWrite` layers, `PortBus` (`.PortIo`),
+// `on_block_event` (`BEV_NEIGHBOR_CHANGED`), `on_client_block_break` (facade anti-flicker),
+// stateful `MCP1` block drops, Facade / Connector Upgrade / Filter Module interactions,
+// `on_item_tooltip`, `on_screen_lifecycle` (`OPEN_CONFIG`), and server-authoritative `NetC2s`.
+
+/// One registered `PortBus` endpoint owned by XNet.
+@derive(Copy, Eq)
+pub struct OwnedPort {
+    /// Block coordinate.
+    pub pos: Pos3
+    /// `PORT_DOMAIN_ENERGY` or `PORT_DOMAIN_ITEM`.
+    pub domain: u64
+    /// Registered capacity.
+    pub capacity: i64
+    /// Last synced energy amount (for `The One Probe` / `port_query_neighbor` display).
+    pub last_synced: i64
+}
+
+/// Pending player-slot write guard against stale host-mirror echoes.
+@derive(Copy, Eq)
+pub struct PendingSlotWrite {
+    /// Stack written.
+    pub stack: ItemStack
+    /// Server tick when the guard expires.
+    pub until_tick: u64
+    /// Whether this guard is active.
+    pub active: bool
+}
+
+/// Full live mod state (heap-allocated inside `XnStateBox` to keep hook stack frames tiny).
+pub struct XnLiveState {
+    /// Authoritative XNet world state.
+    pub world: XNetWorld
+    /// Active server-backed GUI sessions keyed by `player_id`.
+    pub sessions: Map<u32, PlayerSession>
+    /// Local player ID whose server-backed screen is displayed (integrated server / client).
+    pub local_screen_pid: u32
+    /// Per-player C2S rate limiters.
+    pub rate: Map<u32, RateBucket>
+    /// Client-only transient UI state.
+    pub ui: XnUiState
+    /// Client-only 3D overlay render state.
+    pub render: XnRenderState
+    /// Owned `PortBus` endpoints.
+    pub owned_ports: Vec<OwnedPort>
+    /// Pending `set_player_slot` echo guards.
+    pub pending_pid: u32
+    /// Per-slot echo guards (`0..41`).
+    pub pending_slots: [PendingSlotWrite; 41]
+    /// Positions undergoing an internal `set_block` swap (facade apply/remove, upgrade, testsetup).
+    pub pending_swaps: Set<Pos3>
+    /// Cable/connector positions whose `MBSP` connection state should be synced on next server tick.
+    pub pending_state_sync: Vec<Pos3>
+    /// Queued client-side `(pos, state_name)` mimic updates (`""` clears).
+    pub pending_mimics: Vec<(Pos3, str)>
+    /// True when the client must clear and re-apply all `Gpu.set_block_mimic` overrides.
+    pub need_resync_mimics: bool
+    /// True when Blood-range `MCP1` entries must be pushed to the host on next server tick.
+    pub need_reintern_components: bool
+    /// True when all `PortBus` endpoints must be re-registered on next server tick.
+    pub need_resync_ports: bool
+    /// True when all connector `power_out` sided redstone states must be re-applied.
+    pub need_resync_redstone: bool
+    /// True when all cable `MBSP` states should be re-synced on next server tick.
+    pub need_resync_all_cables: bool
+    /// Last observed server tick.
+    pub last_server_tick: u64
+    /// Last observed client tick.
+    pub last_client_tick: u64
+    /// Last `WorldRead.block_changes` sequence cursor.
+    pub last_block_change_seq: u64
+}
+
+/// 8-byte wrapper stored in `marrow.StateLease` (keeps Windows 1 MiB render-thread stack safe).
+pub struct XnStateBox {
+    /// Heap-boxed `XnLiveState`.
+    pub inner: std.Box<XnLiveState>
+}
+
+priv fn new_live_box() -> XnStateBox {
+    let epw: PendingSlotWrite = PendingSlotWrite { stack: ItemStack.empty(), until_tick: 0u64, active: false }
+    XnStateBox {
+        inner: std.Box.new<XnLiveState>(XnLiveState {
+            world: XNetWorld.new(),
+            sessions: Map.new<u32, PlayerSession>(),
+            local_screen_pid: 0u32,
+            rate: Map.new<u32, RateBucket>(),
+            ui: XnUiState.new(),
+            render: XnRenderState.new(),
+            owned_ports: Vec.new<OwnedPort>(),
+            pending_pid: 0u32,
+            pending_slots: [epw; 41],
+            pending_swaps: Set.new<Pos3>(),
+            pending_state_sync: Vec.new<Pos3>(),
+            pending_mimics: Vec.new<(Pos3, str)>(),
+            need_resync_mimics: false,
+            need_reintern_components: false,
+            need_resync_ports: false,
+            need_resync_redstone: false,
+            need_resync_all_cables: false,
+            last_server_tick: 0u64,
+            last_client_tick: 0u64,
+            last_block_change_seq: 0u64,
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live `XnRead` and `XnWrite` layers
+// ---------------------------------------------------------------------------
+
+/// Reads the live `BlockState` name at `pos`, or `""` when air/unloaded.
+pub fn read_state_name_live(pos: Pos3) -> str needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return "" }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n.to_u64() > 256u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+/// Reads the pick-block / item icon hash for the block at `pos` (`0` when air/unloaded).
+pub fn live_block_icon_hash(pos: Pos3) -> u64 needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return 0u64 }
+    if marrow.WorldRead.block_meta(sid) is .Some(bm) {
+        if bm.clone_item_hash != 0u64 { return bm.clone_item_hash }
+        if bm.block_item_hash != 0u64 { return bm.block_item_hash }
+    }
+    let sn: str = read_state_name_live(pos)
+    if sn.is_empty() { return 0u64 }
+    let bid: str = parse_block_state_id(sn)
+    if bid.is_empty() || bid == "minecraft:air" { 0u64 } else { prim.id_hash_full(bid) }
+}
+
+priv fn query_port_at(target: Pos3, target_face: u8, domain: u64) -> marrow.PortView needs { marrow.WorldRead } {
+    let f: u8 = if target_face < 6u8 { target_face } else { FACE_NORTH }
+    let from: Pos3 = Pos3.step(target, f)
+    marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(f), domain)
+}
+
+priv fn read_entry_tag_hashes(item_hash: u64, mut out: [u64; 64]) -> u64 needs { marrow.Data } {
+    if item_hash == 0u64 { return 0u64 }
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Data.entry_tags(marrow.TAG_KIND_ITEM, item_hash, mut buf)
+    if n <= 0i64 { return 0u64 }
+    let used: u64 = if n.to_u64() > 2048u64 { 2048u64 } else { n.to_u64() }
+    let cnt: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= used && cnt < 64u64 {
+        if i == used || buf[i] == '\n' {
+            if i > start {
+                let s: str = std.text.from_utf8_slice(buf[start..i]) ?? ""
+                if !s.is_empty() {
+                    out[cnt] = std.hash.xxh64(s, 0u64)
+                    cnt += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+priv fn is_vanilla_furnace_id(bid: str) -> bool {
+    bid == "minecraft:furnace" || bid == "minecraft:blast_furnace" || bid == "minecraft:smoker"
+}
+
+/// Live `XnRead` layer backed by `marrow.WorldRead` and `marrow.Data`.
+pub layer LiveXnRead(_tag: u8): XnRead needs { marrow.WorldRead, marrow.Data } {
+    fn is_loaded(pos: Pos3) -> bool {
+        marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32)
+    }
+    fn block_state_name(pos: Pos3) -> str {
+        read_state_name_live(pos)
+    }
+    fn block_icon_hash(pos: Pos3) -> u64 {
+        live_block_icon_hash(pos)
+    }
+    fn has_item_handler(pos: Pos3, face: u8) -> bool {
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
+        if pv.present { return true }
+        marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, face).is_some()
+    }
+    fn read_item_slots(pos: Pos3, face: u8, mut out: [ExtItemSlot]) -> u32 {
+        if out.len() == 0u64 { return 0u32 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
+        if pv.present {
+            if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
+                let page: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+                let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+                let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_ITEM, 0u32, mut page)
+                let lim: u64 = std.num.min(total.to_u64(), std.num.min(64u64, out.len()))
+                for i in 0u64..lim {
+                    let sv: marrow.PortSlotView = page[i]
+                    let st: ItemStack = if sv.resource_hash != 0u64 && sv.amount > 0i64 && sv.meta_id != META_ID_INVALID {
+                        ItemStack.new(sv.resource_hash, sv.meta_id, sv.amount)
+                    } else { ItemStack.empty() }
+                    out[i] = ExtItemSlot { raw_slot: marrow.STORAGE_SLOT_ANY, stack: st }
+                }
+                return lim.to_u32()
+            }
+            let st: ItemStack = if pv.resource_hash != 0u64 && pv.amount > 0i64 && pv.meta_id != META_ID_INVALID {
+                ItemStack.new(pv.resource_hash, pv.meta_id, pv.amount)
+            } else { ItemStack.empty() }
+            out[0u64] = ExtItemSlot { raw_slot: marrow.STORAGE_SLOT_ANY, stack: st }
+            return 1u32
+        }
+        let lt: [u8; 1] = [0u8; 1]
+        let .Some(ci) = marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, 0u32, mut lt[0u64..0u64]) else {
+            return 0u32
+        }
+        if (ci.flags & marrow.CONTAINER_FLAG_HAS_LOOT_TABLE) != 0u32 { return 0u32 }
+        // Exact sided slot view for vanilla furnaces (AbstractFurnaceBlockEntity.getSlotsForFace).
+        if (ci.flags & marrow.CONTAINER_FLAG_IS_SIDED) != 0u32 && face < 6u8 && ci.slot_count == 3u32 {
+            let bid: str = parse_block_state_id(read_state_name_live(pos))
+            if is_vanilla_furnace_id(bid) {
+                if face == FACE_UP {
+                    let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, 0u16)
+                    out[0u64] = ExtItemSlot { raw_slot: 0u16, stack: ItemStack.from_handle(sh) }
+                    return 1u32
+                } else if face == FACE_DOWN {
+                    let sh2: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, 2u16)
+                    out[0u64] = ExtItemSlot { raw_slot: 2u16, stack: ItemStack.from_handle(sh2) }
+                    if out.len() >= 2u64 {
+                        let sh1: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, 1u16)
+                        out[1u64] = ExtItemSlot { raw_slot: 1u16, stack: ItemStack.from_handle(sh1) }
+                        return 2u32
+                    }
+                    return 1u32
+                } else {
+                    let sh1: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, 1u16)
+                    out[0u64] = ExtItemSlot { raw_slot: 1u16, stack: ItemStack.from_handle(sh1) }
+                    return 1u32
+                }
+            }
+        }
+        let lim: u64 = std.num.min(ci.slot_count.to_u64(), out.len())
+        for i in 0u64..lim {
+            let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, i.to_u16())
+            out[i] = ExtItemSlot { raw_slot: i.to_u16(), stack: ItemStack.from_handle(sh) }
+        }
+        lim.to_u32()
+    }
+    fn has_fluid_handler(pos: Pos3, face: u8) -> bool {
+        query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID).present
+    }
+    fn read_fluid_slots(pos: Pos3, face: u8, mut out: [FluidSlot]) -> u32 {
+        if out.len() == 0u64 { return 0u32 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID)
+        if !pv.present { return 0u32 }
+        if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
+            let page: [marrow.PortSlotView; 16] = [marrow.port_slot_view_empty(); 16]
+            let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_FLUID, 0u32, mut page)
+            let lim: u64 = std.num.min(total.to_u64(), std.num.min(16u64, out.len()))
+            for i in 0u64..lim {
+                out[i] = FluidSlot { fluid_hash: page[i].resource_hash, amount: page[i].amount, capacity: page[i].capacity }
+            }
+            return lim.to_u32()
+        }
+        out[0u64] = FluidSlot { fluid_hash: pv.resource_hash, amount: pv.amount, capacity: pv.capacity }
+        1u32
+    }
+    fn energy_info(pos: Pos3, face: u8) -> (bool, i64, i64, bool, bool, u64) {
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ENERGY)
+        if !pv.present { return (false, 0i64, 0i64, false, false, 0u64) }
+        let can_ins: bool = (pv.access & marrow.PORT_ACCESS_INSERT) != 0u8
+        let can_ext: bool = (pv.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+        if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
+            let page: [marrow.PortSlotView; 4] = [marrow.port_slot_view_empty(); 4]
+            let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_ENERGY, 0u32, mut page)
+            if total > 0u32 {
+                let rh: u64 = if page[0u64].resource_hash != 0u64 { page[0u64].resource_hash } else { pv.resource_hash }
+                return (true, page[0u64].amount, page[0u64].capacity, can_ext, can_ins, rh)
+            }
+        }
+        (true, pv.amount, pv.capacity, can_ext, can_ins, pv.resource_hash)
+    }
+    fn redstone_signal_at(pos: Pos3, face: u8) -> u8 {
+        let (wk, st) = marrow.WorldRead.redstone_signal(pos.dim, pos.x, pos.y, pos.z, face)
+        if st > wk { st } else { wk }
+    }
+    fn redstone_input_at(pos: Pos3) -> u8 {
+        let best: u8 = 0u8
+        for f in 0u8..6u8 {
+            let nb: Pos3 = Pos3.step(pos, f)
+            let (wk, st) = marrow.WorldRead.redstone_signal(nb.dim, nb.x, nb.y, nb.z, face_opposite(f))
+            let s: u8 = if st > wk { st } else { wk }
+            if s > best { best = s }
+        }
+        best
+    }
+    fn item_damage(key: ItemKey) -> u32 {
+        if !ItemKey.is_valid(key) || key.meta_id == 0u32 { return 0u32 }
+        match marrow.WorldRead.item_details_for(key.hash, key.meta_id) {
+            .Some(d) => d.damage,
+            .None => 0u32,
+        }
+    }
+    fn item_has_tag(item_hash: u64, tag_hash: u64) -> bool {
+        if item_hash == 0u64 || tag_hash == 0u64 { return false }
+        marrow.Data.tag_has(tag_hash, resource.key_from_bits(item_hash))
+    }
+    fn items_share_tag(a_hash: u64, b_hash: u64) -> (bool, bool) {
+        let ta: [u64; 64] = [0u64; 64]
+        let na: u64 = read_entry_tag_hashes(a_hash, mut ta)
+        if na == 0u64 { return (false, false) }
+        if a_hash == b_hash { return (true, true) }
+        let tb: [u64; 64] = [0u64; 64]
+        let nb: u64 = read_entry_tag_hashes(b_hash, mut tb)
+        for i in 0u64..na {
+            for j in 0u64..nb {
+                if ta[i] == tb[j] { return (true, true) }
+            }
+        }
+        (false, true)
+    }
+}
+
+/// Live `XnWrite` layer backed by `marrow.WorldRead` and `marrow.WorldWrite`.
+pub layer LiveXnWrite(_tag: u8): XnWrite needs { marrow.WorldRead, marrow.WorldWrite } {
+    fn item_insert(pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
+        if pv.present {
+            let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+            return marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, amount, simulate)
+        }
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+            key.hash, key.meta_id, amount, 0u16, simulate,
+        )
+        if res.moved > 0i64 { res.moved } else { 0i64 }
+    }
+    fn item_extract(pos: Pos3, face: u8, raw_slot: u16, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
+        if pv.present {
+            let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+            return marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, max_amount, simulate)
+        }
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            pos.dim, pos.x, pos.y, pos.z, face, raw_slot,
+            key.hash, key.meta_id, -max_amount, 0u16, simulate,
+        )
+        if res.moved < 0i64 { -res.moved } else { 0i64 }
+    }
+    fn fluid_insert(pos: Pos3, face: u8, fluid_hash: u64, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 || fluid_hash == 0u64 { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID)
+        if !pv.present { return 0i64 }
+        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount, simulate)
+    }
+    fn fluid_extract(pos: Pos3, face: u8, fluid_hash: u64, max_amount: i64, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || fluid_hash == 0u64 { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID)
+        if !pv.present { return 0i64 }
+        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, max_amount, simulate)
+    }
+    fn energy_insert(pos: Pos3, face: u8, res_hash: u64, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ENERGY)
+        if !pv.present { return 0i64 }
+        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+        let rh: u64 = if pv.resource_hash != 0u64 { pv.resource_hash } else if res_hash != 0u64 { res_hash } else { energy_res_hash() }
+        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, amount, simulate)
+    }
+    fn energy_extract(pos: Pos3, face: u8, res_hash: u64, max_amount: i64, simulate: bool) -> i64 {
+        if max_amount <= 0i64 { return 0i64 }
+        let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ENERGY)
+        if !pv.present { return 0i64 }
+        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
+        let rh: u64 = if pv.resource_hash != 0u64 { pv.resource_hash } else if res_hash != 0u64 { res_hash } else { energy_res_hash() }
+        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, max_amount, simulate)
+    }
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6]) {
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, weak, strong)
+    }
+    fn set_block_state_name(pos: Pos3, state_name: str) {
+        if marrow.WorldRead.block_state_id(state_name) is .Some(sid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+        }
+    }
+    fn drop_overflow(pos: Pos3, stack: ItemStack) {
+        if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+        let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+        let v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+        let _ = marrow.WorldWrite.drop_item_ex(pos.dim, p, v, ItemStack.to_handle(stack), -1i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_vcat(mut st: XnLiveState) needs { marrow.Core } {
+    if st.world.catalog.vcat_loaded { return }
+    let hx: str = marrow.Core.cfg_get_str(CFG_VCAT_HEX, "")
+    if hx.len() > 0u64 && hx.len() <= MAX_VCAT_BYTES * 2u64 {
+        let hb: [u8] = hx
+        if prim.decode_hex_bytes(hb) is .Some(raw) {
+            let _ = ItemCatalog.load_vcat(mut st.world.catalog, raw.view_of())
+        }
+    }
+}
+
+priv fn local_player_id() -> u32 needs { marrow.WorldRead } {
+    let buf: [u32; 4] = [0u32; 4]
+    let n: u32 = marrow.WorldRead.player_list(mut buf)
+    if n > 0u32 && buf[0u64] != 0u32 { buf[0u64] } else { marrow.LOCAL_PLAYER_ID }
+}
+
+priv fn player_uuid_of(pid: u32) -> Uuid128 needs { marrow.WorldRead } {
+    if pid == 0u32 { return Uuid128.zero() }
+    match marrow.WorldRead.player_uuid(pid) {
+        .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+        .None => Uuid128 { hi: 0u64, lo: pid.to_u64() + 1u64 },
+    }
+}
+
+priv fn player_block_pos(pid: u32) -> Pos3 needs { marrow.WorldRead } {
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    pos3(dim, std.f64.floor(pp.x).to_i32(), std.f64.floor(pp.y).to_i32(), std.f64.floor(pp.z).to_i32())
+}
+
+priv fn player_status(pid: u32) -> (bool, bool, bool) needs { marrow.WorldRead } {
+    // Returns (alive_and_not_spectator, creative, sneaking)
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        let alive: bool = (v.flags & marrow.PLAYER_FLAG_DEAD) == 0u32 && v.health > 0.0f32
+        let spec: bool = v.game_mode == marrow.GAME_MODE_SPECTATOR
+        let creat: bool = v.game_mode == marrow.GAME_MODE_CREATIVE
+        let snk: bool = (v.flags & marrow.PLAYER_FLAG_SNEAKING) != 0u32
+        return (alive && !spec, creat, snk)
+    }
+    (true, false, false)
+}
+
+priv fn player_in_reach(pid: u32, pos: Pos3) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_dim(pid) != pos.dim { return false }
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dx: f64 = pp.x - (pos.x.to_f64() + 0.5f64)
+    let dy: f64 = (pp.y + 1.0f64) - (pos.y.to_f64() + 0.5f64)
+    let dz: f64 = pp.z - (pos.z.to_f64() + 0.5f64)
+    dx * dx + dy * dy + dz * dz <= GUI_REACH_SQ
+}
+
+priv fn read_player_inv(st: XnLiveState, pid: u32, carried: ItemStack, now_tick: u64) -> PlayerInv needs { marrow.WorldRead } {
+    let inv: PlayerInv = PlayerInv.empty()
+    let use_p: bool = st.pending_pid == pid
+    for i in 0u64..PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, i.to_u16())
+        let got: ItemStack = ItemCatalog.stack_from_handle(st.world.catalog, sh)
+        if use_p && st.pending_slots[i].active && now_tick <= st.pending_slots[i].until_tick && got != st.pending_slots[i].stack {
+            inv.slots[i] = st.pending_slots[i].stack
+        } else {
+            inv.slots[i] = got
+        }
+    }
+    inv.carried = carried
+    inv
+}
+
+priv fn flush_player_inv(mut st: XnLiveState, pid: u32, inv: PlayerInv, now_tick: u64) needs { marrow.WorldWrite } {
+    if inv.dirty_mask == 0u64 { return }
+    if st.pending_pid != pid {
+        let epw: PendingSlotWrite = PendingSlotWrite { stack: ItemStack.empty(), until_tick: 0u64, active: false }
+        st.pending_slots = [epw; 41]
+        st.pending_pid = pid
+    }
+    for i in 0u64..PLAYER_INV_SLOTS {
+        if (inv.dirty_mask & (1u64 << i)) == 0u64 { continue }
+        let s: ItemStack = inv.slots[i]
+        if !ItemStack.is_empty(s) && s.key.meta_id != 0u32 {
+            let _ = push_meta_to_host(st.world.components, s.key.meta_id)
+        }
+        if marrow.WorldWrite.set_player_slot(pid, i.to_u16(), ItemStack.to_handle(s)) {
+            st.pending_slots[i] = PendingSlotWrite { stack: s, until_tick: now_tick + PENDING_SLOT_TTL_TICKS, active: true }
+        }
+    }
+}
+
+priv fn set_player_slot_guarded(mut st: XnLiveState, pid: u32, slot: u16, s: ItemStack, now_tick: u64) -> bool needs { marrow.WorldWrite } {
+    if slot.to_u64() >= PLAYER_INV_SLOTS { return false }
+    if !ItemStack.is_empty(s) && s.key.meta_id != 0u32 {
+        let _ = push_meta_to_host(st.world.components, s.key.meta_id)
+    }
+    if !marrow.WorldWrite.set_player_slot(pid, slot, ItemStack.to_handle(s)) { return false }
+    if st.pending_pid != pid {
+        let epw: PendingSlotWrite = PendingSlotWrite { stack: ItemStack.empty(), until_tick: 0u64, active: false }
+        st.pending_slots = [epw; 41]
+        st.pending_pid = pid
+    }
+    st.pending_slots[slot.to_u64()] = PendingSlotWrite { stack: s, until_tick: now_tick + PENDING_SLOT_TTL_TICKS, active: true }
+    true
+}
+
+priv fn drop_stack_safe(st: XnLiveState, pos: Pos3, s: ItemStack) needs { marrow.WorldWrite } {
+    if ItemStack.is_empty(s) || !ItemKey.is_valid(s.key) { return }
+    if s.key.meta_id != 0u32 {
+        let _ = push_meta_to_host(st.world.components, s.key.meta_id)
+    }
+    let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    let v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(pos.dim, p, v, ItemStack.to_handle(s), -1i32)
+}
+
+priv fn send_msg(pid: u32, text: str) needs { marrow.Core, marrow.WorldWrite } {
+    if text.is_empty() { return }
+    if pid == 0u32 {
+        marrow.Core.log(.Info, "[xnet] ${text}")
+    } else {
+        let _ = marrow.WorldWrite.send_player_message(pid, marrow.MSG_KIND_SYSTEM, text)
+    }
+}
+
+priv fn send_s2c(pid: u32, pkt: S2cPacket) needs { marrow.Net } {
+    if pid == 0u32 { return }
+    let raw: Vec<u8> = encode_s2c(pkt)
+    let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), raw.view_of())
+}
+
+priv fn broadcast_mimic(mut st: XnLiveState, pos: Pos3, state_name: str) needs { marrow.WorldRead, marrow.Net } {
+    let eff: str = if state_name == "xnet:facade" { "" } else { state_name.clone() }
+    st.pending_mimics.push((pos, eff.clone()))
+    let raw: Vec<u8> = encode_s2c(.MimicSet { pos: pos, state_name: move eff })
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let pids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+    for i in 0u64..lim {
+        if pids[i] != 0u32 {
+            let _ = marrow.Net.send_player(pids[i], ch, raw.view_of())
+        }
+    }
+}
+
+priv fn send_all_mimics_to(st: XnLiveState, pid: u32) needs { marrow.Net } {
+    if pid == 0u32 { return }
+    send_s2c(pid, .MimicClearAll)
+    for i in 0u64..st.world.cables.len() {
+        let ms: str = st.world.cables[i].mimic_state.clone()
+        if !ms.is_empty() && ms != "xnet:facade" {
+            send_s2c(pid, .MimicSet { pos: st.world.cables[i].pos, state_name: move ms })
+        }
+    }
+}
+
+priv fn flush_client_mimics(mut st: XnLiveState) needs { marrow.Gpu, marrow.WorldRead } {
+    if st.need_resync_mimics {
+        st.need_resync_mimics = false
+        let _ = marrow.Gpu.clear_block_mimics()
+        for i in 0u64..st.world.cables.len() {
+            let ms: str = st.world.cables[i].mimic_state.clone()
+            if !ms.is_empty() && ms != "xnet:facade" {
+                let p: Pos3 = st.world.cables[i].pos
+                if marrow.WorldRead.block_state_id(ms) is .Some(msid) {
+                    let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, msid)
+                }
+            }
+        }
+        st.pending_mimics.clear()
+        return
+    }
+    if st.pending_mimics.is_empty() { return }
+    let q: Vec<(Pos3, str)> = std.mem.replace<Vec<(Pos3, str)>>(mut st.pending_mimics, Vec.new<(Pos3, str)>())
+    for i in 0u64..q.len() {
+        let p: Pos3 = q[i].0
+        let sn: str = q[i].1.clone()
+        if sn.is_empty() || sn == "xnet:facade" {
+            let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, 0u32)
+        } else if marrow.WorldRead.block_state_id(sn) is .Some(msid) {
+            let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, msid)
+        }
+    }
+}
+
+priv fn sync_active_screen_cfg(st: XnLiveState) needs { marrow.Save } {
+    let sid: u16 = if st.ui.config_open {
+        SCREEN_CONFIG
+    } else if st.local_screen_pid != 0u32 {
+        match st.sessions.lookup(st.local_screen_pid) {
+            .Some(s) => s.screen_id,
+            .None => SCREEN_NONE,
+        }
+    } else { SCREEN_NONE }
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "${sid}")
+}
+
+priv fn close_player_session(mut st: XnLiveState, pid: u32, now_tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if st.sessions.remove(pid) is .Some(old) {
+        if !ItemStack.is_empty(old.carried) {
+            let inv: PlayerInv = read_player_inv(st, pid, old.carried, now_tick)
+            let dp: Pos3 = player_block_pos(pid)
+            provide { LiveXnWrite(0u8) } {
+                refund_carried(mut inv, st.world.catalog, old.locked_slot, dp)
+            }
+            flush_player_inv(mut st, pid, inv, now_tick)
+        }
+        let _ = marrow.WorldWrite.close_screen(pid)
+    }
+    if st.local_screen_pid == pid {
+        st.local_screen_pid = 0u32
+        XnUiState.reset_screen(mut st.ui)
+        sync_active_screen_cfg(st)
+    }
+}
+
+priv fn close_sessions_at(mut st: XnLiveState, pos: Pos3, now_tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pids: Vec<u32> = Vec.new<u32>()
+    let kv: [u32] = st.sessions.keys_view()
+    for i in 0u64..kv.len() {
+        if st.sessions.lookup(kv[i]) is .Some(s) {
+            if s.screen_id != SCREEN_NONE && s.screen_id != SCREEN_FILTER_MODULE && s.pos == pos {
+                pids.push(kv[i])
+            }
+        }
+    }
+    for i in 0u64..pids.len() {
+        close_player_session(mut st, pids[i], now_tick)
+    }
+}
+
+priv fn refresh_ctrl_cached_blocks(mut st: XnLiveState, tick: u64, force: bool) needs { marrow.WorldRead, marrow.Data } {
+    let lpid: u32 = st.local_screen_pid
+    if lpid == 0u32 { return }
+    let .Some(sess) = st.sessions.lookup(lpid) else { return }
+    if sess.screen_id != SCREEN_CONTROLLER { return }
+    let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+    if force || st.ui.cached_blocks_rev != st.world.rev || tick >= st.ui.cached_blocks_tick + 10u64 {
+        st.ui.cached_blocks = provide { LiveXnRead(0u8) } { collect_connected_blocks(st.world, ci_u.to_u64()) }
+        st.ui.cached_blocks_rev = st.world.rev
+        st.ui.cached_blocks_tick = tick
+    }
+}
+
+priv fn open_player_session(
+    mut st: XnLiveState,
+    pid: u32,
+    sid: u16,
+    pos: Pos3,
+    locked_slot: u16,
+    now_tick: u64,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let prev_rev: u32 = 0u32
+    if st.sessions.remove(pid) is .Some(old) {
+        prev_rev = old.screen_rev
+        if !ItemStack.is_empty(old.carried) {
+            let inv: PlayerInv = read_player_inv(st, pid, old.carried, now_tick)
+            let dp: Pos3 = player_block_pos(pid)
+            provide { LiveXnWrite(0u8) } {
+                refund_carried(mut inv, st.world.catalog, old.locked_slot, dp)
+            }
+            flush_player_inv(mut st, pid, inv, now_tick)
+        }
+    }
+    let sess: PlayerSession = PlayerSession {
+        player_id: pid,
+        screen_id: sid,
+        screen_rev: prev_rev + 1u32,
+        pos: pos,
+        locked_slot: locked_slot,
+        carried: ItemStack.empty(),
+    }
+    st.sessions.insert(pid, sess)
+    st.local_screen_pid = pid
+    XnUiState.reset_screen(mut st.ui)
+    if sid == SCREEN_CONTROLLER {
+        refresh_ctrl_cached_blocks(mut st, now_tick, true)
+    }
+    let _ = marrow.WorldWrite.open_screen(pid, sid, pos.dim, pos.x, pos.y, pos.z)
+    sync_active_screen_cfg(st)
+}
+
+priv fn flush_ui_outbox(mut st: XnLiveState) needs { marrow.Net } {
+    if st.ui.outbox.is_empty() { return }
+    let ch: u64 = marrow.channel_hash(CHAN_C2S)
+    for i in 0u64..st.ui.outbox.len() {
+        let raw: Vec<u8> = encode_c2s(st.ui.outbox[i])
+        let _ = marrow.Net.send_server(ch, raw.view_of())
+    }
+    st.ui.outbox.clear()
+}
+
+// ---------------------------------------------------------------------------
+// PortBus registration & sync
+// ---------------------------------------------------------------------------
+
+priv fn reg_port(mut st: XnLiveState, pos: Pos3, domain: u64, access: u8, cap: i64) needs { marrow.WorldWrite } {
+    for i in 0u64..st.owned_ports.len() {
+        if st.owned_ports[i].pos == pos && st.owned_ports[i].domain == domain {
+            if st.owned_ports[i].capacity == cap { return }
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, domain)
+            let _ = marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, domain, access, cap)
+            let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, domain, marrow.PORT_FLAG_DYNAMIC)
+            st.owned_ports[i].capacity = cap
+            st.owned_ports[i].last_synced = -1i64
+            return
+        }
+    }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, domain, access, cap) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, domain, marrow.PORT_FLAG_DYNAMIC)
+        st.owned_ports.push(OwnedPort { pos: pos, domain: domain, capacity: cap, last_synced: -1i64 })
+    }
+}
+
+priv fn unreg_ports_at(mut st: XnLiveState, pos: Pos3) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < st.owned_ports.len() {
+        if st.owned_ports[i].pos == pos {
+            let dom: u64 = st.owned_ports[i].domain
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, dom)
+            let last: u64 = st.owned_ports.len() - 1u64
+            if i != last { st.owned_ports[i] = st.owned_ports[last] }
+            let _ = st.owned_ports.pop() ?? OwnedPort { pos: pos, domain: 0u64, capacity: 0i64, last_synced: 0i64 }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn unreg_all_ports(mut st: XnLiveState) needs { marrow.WorldWrite } {
+    for i in 0u64..st.owned_ports.len() {
+        let op: OwnedPort = st.owned_ports[i]
+        let _ = marrow.WorldWrite.port_unregister(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, FACE_NONE, op.domain)
+    }
+    st.owned_ports.clear()
+}
+
+priv fn resync_all_ports(mut st: XnLiveState) needs { marrow.WorldWrite } {
+    unreg_all_ports(mut st)
+    let c_cap: i64 = st.world.config.controller_max_rf
+    let w_cap: i64 = st.world.config.wireless_router_max_rf
+    for i in 0u64..st.world.controllers.len() {
+        let p: Pos3 = st.world.controllers[i].pos
+        reg_port(mut st, p, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, c_cap)
+        reg_port(mut st, p, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 4i64)
+    }
+    for i in 0u64..st.world.wireless_routers.len() {
+        let p: Pos3 = st.world.wireless_routers[i].pos
+        reg_port(mut st, p, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, w_cap)
+    }
+    for i in 0u64..st.world.cables.len() {
+        if CableKind.is_connector(st.world.cables[i].kind) {
+            let p: Pos3 = st.world.cables[i].pos
+            let adv: bool = st.world.cables[i].kind == .AdvancedConnector
+            reg_port(mut st, p, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, XNetConfig.max_rf_buf(st.world.config, adv))
+        }
+    }
+}
+
+priv fn sync_energy_port_mirrors(mut st: XnLiveState) needs { marrow.WorldWrite } {
+    let rh: u64 = energy_res_hash()
+    for i in 0u64..st.owned_ports.len() {
+        if st.owned_ports[i].domain != marrow.PORT_DOMAIN_ENERGY { continue }
+        let p: Pos3 = st.owned_ports[i].pos
+        let cur: i64 = if st.world.ctrl_by_pos.lookup(p) is .Some(ci) {
+            st.world.controllers[ci.to_u64()].energy
+        } else if st.world.wr_by_pos.lookup(p) is .Some(wi) {
+            st.world.wireless_routers[wi.to_u64()].energy
+        } else if st.world.cable_by_pos.lookup(p) is .Some(ki) {
+            st.world.cables[ki.to_u64()].energy
+        } else { -1i64 }
+        if cur >= 0i64 && cur != st.owned_ports[i].last_synced {
+            let _ = marrow.WorldWrite.port_sync_state(p.dim, p.x, p.y, p.z, FACE_NONE, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, cur)
+            st.owned_ports[i].last_synced = cur
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cable MBSP blockstate sync & component pinning
+// ---------------------------------------------------------------------------
+
+priv fn queue_sync_pos(mut st: XnLiveState, pos: Pos3) {
+    for i in 0u64..st.pending_state_sync.len() {
+        if st.pending_state_sync[i] == pos { return }
+    }
+    if st.pending_state_sync.len() < 4096u64 {
+        st.pending_state_sync.push(pos)
+    }
+}
+
+priv fn queue_sync_around(mut st: XnLiveState, pos: Pos3) {
+    if st.world.cable_by_pos.contains(pos) { queue_sync_pos(mut st, pos) }
+    for f in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(pos, f)
+        if st.world.cable_by_pos.contains(nb) { queue_sync_pos(mut st, nb) }
+    }
+}
+
+priv fn sync_cable_state_at(mut st: XnLiveState, pos: Pos3) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .Some(ki_u) = st.world.cable_by_pos.lookup(pos) else { return }
+    let ki: u64 = ki_u.to_u64()
+    if !marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32) { return }
+    let sides: [ConnType; 6] = provide { LiveXnRead(0u8) } { compute_cable_sides(st.world, ki) }
+    let sides_changed: bool = sides != st.world.cables[ki].sides
+    st.world.cables[ki].sides = sides
+    if sides_changed { st.world.rev += 1u64 }
+
+    // Facaded cables/connectors stay as `xnet:facade` in-world (full-cube shape + Gpu.set_block_mimic).
+    if CableNode.is_facaded(st.world.cables[ki]) { return }
+
+    let cur_sn: str = read_state_name_live(pos)
+    let want_id: str = "xnet:${cable_path(st.world.cables[ki].kind, st.world.cables[ki].color)}"
+    if parse_block_state_id(cur_sn) != want_id { return }
+    let wl: bool = parse_block_state_prop(cur_sn, "waterlogged") == "true"
+    st.world.cables[ki].waterlogged = wl
+    let want_sn: str = cable_block_state_name(st.world.cables[ki].kind, st.world.cables[ki].color, sides, wl)
+    if cur_sn != want_sn {
+        if marrow.WorldRead.block_state_id(want_sn) is .Some(sid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+        }
+    }
+}
+
+priv fn pin_all_persisted_metas(mut w: XNetWorld) needs { marrow.WorldRead } {
+    for ci in 0u64..w.controllers.len() {
+        for fs in 0u64..CTRL_FILTER_SLOTS {
+            let m: u32 = w.controllers[ci].filter_slots[fs].key.meta_id
+            if m != 0u32 && m != META_ID_INVALID && m < component.BLOOD_META_ID_MIN {
+                w.controllers[ci].filter_slots[fs].key.meta_id = pin_meta_into_table(mut w.components, m)
+            }
+        }
+        for ch in 0u64..w.controllers[ci].channels.len() {
+            for ei in 0u64..w.controllers[ci].channels[ch].connectors.len() {
+                let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+                let mut_e: ConnEntry = e
+                match e.kind {
+                    .Item { s } => {
+                        let ns: ItemConnSettings = s
+                        for fi in 0u64..ITEM_FILTER_SIZE {
+                            let m: u32 = ns.filters[fi].meta_id
+                            if m != 0u32 && m != META_ID_INVALID && m < component.BLOOD_META_ID_MIN {
+                                ns.filters[fi].meta_id = pin_meta_into_table(mut w.components, m)
+                            }
+                        }
+                        mut_e.kind = .Item { s: ns }
+                    },
+                    .Fluid { s } => {
+                        let ns: FluidConnSettings = s
+                        if ns.filter.meta_id != 0u32 && ns.filter.meta_id < component.BLOOD_META_ID_MIN {
+                            ns.filter.meta_id = pin_meta_into_table(mut w.components, ns.filter.meta_id)
+                        }
+                        mut_e.kind = .Fluid { s: ns }
+                    },
+                    .Logic { s } => {
+                        let ns: LogicConnSettings = s
+                        for si in 0u64..LOGIC_SENSORS {
+                            let m: u32 = ns.sensors[si].filter.meta_id
+                            if m != 0u32 && m < component.BLOOD_META_ID_MIN {
+                                ns.sensors[si].filter.meta_id = pin_meta_into_table(mut w.components, m)
+                            }
+                        }
+                        mut_e.kind = .Logic { s: ns }
+                    },
+                    .Energy { .. } => {},
+                }
+                w.controllers[ci].channels[ch].connectors[ei] = mut_e
+            }
+        }
+    }
+}
+
+priv fn reintern_all_components(w: XNetWorld) needs { marrow.WorldWrite } {
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(w.components)
+    for i in 0u64..ids.len() {
+        let _ = push_meta_to_host(w.components, ids[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server-authoritative C2S dispatcher
+// ---------------------------------------------------------------------------
+
+/// Validates and executes one `C2sPacket` from `pid` (also callable from `SimHost` tests).
+pub fn handle_c2s_packet(
+    mut st: XnLiveState,
+    pid: u32,
+    pkt: C2sPacket,
+    now_tick: u64,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    // Config save from local GuiConfig (only when singleplayer/op; check player list count == 1 or creative).
+    if pkt.body is .SaveConfig { cfg_vals, show_non_facaded, unsided_csv } {
+        let (ok_p, creat, _snk) = player_status(pid)
+        let pbuf: [u32; 4] = [0u32; 4]
+        let pcnt: u32 = marrow.WorldRead.player_list(mut pbuf)
+        if !ok_p || (pcnt > 1u32 && !creat) { return }
+        apply_config_vals(mut st.world.config, cfg_vals, show_non_facaded, unsided_csv)
+        XNetConfig.save(st.world.config)
+        recompute_router_counts(mut st.world)
+        st.need_resync_ports = true
+        st.world.rev += 1u64
+        return
+    }
+
+    let .Some(sess0) = st.sessions.lookup(pid) else { return }
+    let sess: PlayerSession = sess0
+    if sess.screen_id == SCREEN_NONE || pkt.screen_id != sess.screen_id || pkt.screen_rev != sess.screen_rev {
+        return
+    }
+    if pkt.body is .CloseScreen {
+        close_player_session(mut st, pid, now_tick)
+        return
+    }
+
+    let (ok_player, creative, _snk) = player_status(pid)
+    if !ok_player {
+        close_player_session(mut st, pid, now_tick)
+        return
+    }
+    if sess.screen_id != SCREEN_FILTER_MODULE && !player_in_reach(pid, sess.pos) {
+        close_player_session(mut st, pid, now_tick)
+        return
+    }
+
+    match pkt.body {
+        .PlayerSlot { slot, click } => {
+            if sess.screen_id != SCREEN_CONTROLLER && sess.screen_id != SCREEN_FILTER_MODULE { return }
+            let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+            let fslots: [ItemStack; 4] = [ItemStack.empty(); 4]
+            let has_cf: bool = false
+            let ci_opt: Option<u32> = if sess.screen_id == SCREEN_CONTROLLER { st.world.ctrl_by_pos.lookup(sess.pos) } else { .None }
+            if ci_opt is .Some(ci_u) {
+                fslots = st.world.controllers[ci_u.to_u64()].filter_slots
+                has_cf = true
+            }
+            let (dropped, fm_chg) = apply_player_slot_click(mut inv, st.world.catalog, slot, click, sess.locked_slot, creative, mut fslots, has_cf)
+            if fm_chg {
+                if ci_opt is .Some(ci_u) {
+                    st.world.controllers[ci_u.to_u64()].filter_slots = fslots
+                    st.world.dirty = true
+                    st.world.rev += 1u64
+                }
+            }
+            sess.carried = inv.carried
+            st.sessions.insert(pid, sess)
+            flush_player_inv(mut st, pid, inv, now_tick)
+            if !ItemStack.is_empty(dropped) { drop_stack_safe(st, player_block_pos(pid), dropped) }
+        },
+        .CtrlFilterSlot { slot, click } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+            let fslots: [ItemStack; 4] = st.world.controllers[ci].filter_slots
+            let (dropped, chg) = apply_ctrl_filter_slot_click(mut inv, st.world.catalog, mut fslots, slot, click)
+            if chg {
+                // Pin any JVM-range filter_module meta_id into local table for fast tick matching.
+                for i in 0u64..CTRL_FILTER_SLOTS {
+                    let m: u32 = fslots[i].key.meta_id
+                    if m != 0u32 && m < component.BLOOD_META_ID_MIN {
+                        fslots[i].key.meta_id = pin_meta_into_table(mut st.world.components, m)
+                    }
+                }
+                st.world.controllers[ci].filter_slots = fslots
+                st.world.dirty = true
+                st.world.rev += 1u64
+                marrow.Save.mark_dirty()
+            }
+            sess.carried = inv.carried
+            st.sessions.insert(pid, sess)
+            flush_player_inv(mut st, pid, inv, now_tick)
+            if !ItemStack.is_empty(dropped) { drop_stack_safe(st, player_block_pos(pid), dropped) }
+        },
+        .CreateChannel { channel, ch_type } => {
+            if sess.screen_id != SCREEN_CONTROLLER || ch_type == .None { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            st.world.controllers[ci].channels[channel.to_u64()] = ChannelInfo.new_of(ch_type)
+            st.world.wireless_version += 1u64
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .RemoveChannel { channel } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            // Clear any redstone output driven by a removed Logic channel.
+            if st.world.controllers[ci].channels[ch].ch_type == .Logic {
+                let n: u64 = st.world.controllers[ci].channels[ch].connectors.len()
+                for ei in 0u64..n {
+                    let e: ConnEntry = st.world.controllers[ci].channels[ch].connectors[ei]
+                    if e.kind is .Logic { s } {
+                        if s.mode == .Output {
+                            if st.world.cable_by_consumer.lookup(e.consumer_id) is .Some(ki) {
+                                provide { LiveXnWrite(0u8) } { set_connector_power_out(mut st.world, ki.to_u64(), e.side, 0u8) }
+                            }
+                        }
+                    }
+                }
+            }
+            st.world.controllers[ci].channels[ch] = ChannelInfo.empty()
+            st.world.wireless_version += 1u64
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .UpdateChannel { channel, enabled, mode, name } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            if st.world.controllers[ci].channels[ch].ch_type == .None { return }
+            st.world.controllers[ci].channels[ch].enabled = enabled
+            if st.world.controllers[ci].channels[ch].mode != mode {
+                st.world.controllers[ci].channels[ch].mode = mode
+                st.world.controllers[ci].channels[ch].rr_offset = 0u32
+            }
+            st.world.controllers[ci].channels[ch].name = truncate_utf8(name, MAX_NAME_BYTES)
+            st.world.wireless_version += 1u64
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .CreateConnector { channel, sp } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            let ct: ChannelType = st.world.controllers[ci].channels[ch].ch_type
+            if ct == .None { return }
+            let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(cpos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            if !CableKind.is_connector(st.world.cables[ki].kind) || st.world.cables[ki].blob_id != st.world.controllers[ci].blob_id { return }
+            let .Some(e) = ConnEntry.new_for(ct, st.world.cables[ki].consumer_id, face_opposite(sp.side)) else { return }
+            if upsert_channel_conn(mut st.world, ci, ch, e) {
+                st.world.dirty = true
+                st.world.rev += 1u64
+                marrow.Save.mark_dirty()
+            }
+        },
+        .RemoveConnector { channel, sp } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(cpos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            let cside: u8 = face_opposite(sp.side)
+            if ChannelInfo.find_conn(st.world.controllers[ci].channels[ch], st.world.cables[ki].consumer_id, cside) is .Some(ei) {
+                let old: ConnEntry = st.world.controllers[ci].channels[ch].connectors[ei]
+                if old.kind is .Logic { s } {
+                    if s.mode == .Output {
+                        provide { LiveXnWrite(0u8) } { set_connector_power_out(mut st.world, ki, cside, 0u8) }
+                    }
+                }
+                let last: u64 = st.world.controllers[ci].channels[ch].connectors.len() - 1u64
+                if ei != last {
+                    st.world.controllers[ci].channels[ch].connectors[ei] = st.world.controllers[ci].channels[ch].connectors[last]
+                }
+                let _ = st.world.controllers[ci].channels[ch].connectors.pop() ?? old
+                st.world.dirty = true
+                st.world.rev += 1u64
+                marrow.Save.mark_dirty()
+            }
+        },
+        .UpdateConnector { channel, sp, entry } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            let ct: ChannelType = st.world.controllers[ci].channels[ch].ch_type
+            if ct == .None || !conn_entry_matches_type(entry, ct) { return }
+            let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(cpos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            if !CableKind.is_connector(st.world.cables[ki].kind) || st.world.cables[ki].blob_id != st.world.controllers[ci].blob_id { return }
+            let cid: u32 = st.world.cables[ki].consumer_id
+            let cside: u8 = face_opposite(sp.side)
+            let .Some(ei) = ChannelInfo.find_conn(st.world.controllers[ci].channels[ch], cid, cside) else { return }
+            let adv: bool = st.world.cables[ki].kind == .AdvancedConnector
+            let prev: ConnEntry = st.world.controllers[ci].channels[ch].connectors[ei]
+            let ne: ConnEntry = entry
+            ne.consumer_id = cid
+            ne.side = cside
+            ne.base.prev_pulse = prev.base.prev_pulse
+            // Preserve ghost filter slots from server state (ghost slots are set via SetConnGhost from carried stack).
+            match (prev.kind, ne.kind) {
+                (.Item { s: ps }, .Item { s: ns0 }) => {
+                    let ns: ItemConnSettings = ns0
+                    ns.filters = ps.filters
+                    ns.extract_cursor = ps.extract_cursor
+                    ne.kind = .Item { s: ns }
+                },
+                (.Fluid { s: ps }, .Fluid { s: ns0 }) => {
+                    let ns: FluidConnSettings = ns0
+                    ns.filter = ps.filter
+                    ne.kind = .Fluid { s: ns }
+                },
+                (.Logic { s: ps }, .Logic { s: ns0 }) => {
+                    let ns: LogicConnSettings = ns0
+                    for i in 0u64..LOGIC_SENSORS { ns.sensors[i].filter = ps.sensors[i].filter }
+                    ns.color_mask = ps.color_mask
+                    if ps.mode == .Output && ns.mode == .Sensor {
+                        provide { LiveXnWrite(0u8) } { set_connector_power_out(mut st.world, ki, cside, 0u8) }
+                    }
+                    ne.kind = .Logic { s: ns }
+                },
+                _ => {},
+            }
+            ConnEntry.sanitize(mut ne, adv, st.world.config)
+            st.world.controllers[ci].channels[ch].connectors[ei] = ne
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .SetConnGhost { channel, sp, slot, clear } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let ci: u64 = ci_u.to_u64()
+            let ch: u64 = channel.to_u64()
+            let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(cpos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            if st.world.cables[ki].blob_id != st.world.controllers[ci].blob_id { return }
+            let .Some(ei) = ChannelInfo.find_conn(st.world.controllers[ci].channels[ch], st.world.cables[ki].consumer_id, face_opposite(sp.side)) else { return }
+            let new_key: ItemKey = if clear || ItemStack.is_empty(sess.carried) || !ItemKey.is_valid(sess.carried.key) {
+                ItemKey.empty()
+            } else {
+                sess.carried.key
+            }
+            let e: ConnEntry = st.world.controllers[ci].channels[ch].connectors[ei]
+            match e.kind {
+                .Item { s: s0 } => {
+                    if slot.to_u64() >= ITEM_FILTER_SIZE { return }
+                    let s: ItemConnSettings = s0
+                    s.filters[slot.to_u64()] = new_key
+                    e.kind = .Item { s: s }
+                },
+                .Fluid { s: s0 } => {
+                    if slot != 0u8 { return }
+                    let s: FluidConnSettings = s0
+                    s.filter = new_key
+                    e.kind = .Fluid { s: s }
+                },
+                .Logic { s: s0 } => {
+                    if slot.to_u64() >= LOGIC_SENSORS { return }
+                    let s: LogicConnSettings = s0
+                    s.sensors[slot.to_u64()].filter = new_key
+                    e.kind = .Logic { s: s }
+                },
+                .Energy { .. } => { return },
+            }
+            st.world.controllers[ci].channels[ch].connectors[ei] = e
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .CopyConnector { channel, sp } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            match encode_connector_json(st.world, ci_u.to_u64(), channel.to_u64(), sp) {
+                .Some(js) => {
+                    if st.local_screen_pid == pid {
+                        st.ui.clip_json = js.clone()
+                        st.ui.pending_clip_out = js.clone()
+                    }
+                    send_s2c(pid, .JsonToClipboard { json: move js })
+                },
+                .None => {
+                    send_s2c(pid, .ControllerMsg { text: "Error copying connector!", is_error: true })
+                    if st.local_screen_pid == pid {
+                        st.ui.modal_text = "Error copying connector!"
+                        st.ui.modal_is_error = true
+                    }
+                },
+            }
+        },
+        .CopyChannel { channel } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let res: Option<str> = provide { LiveXnRead(0u8) } { encode_channel_json(st.world, ci_u.to_u64(), channel.to_u64()) }
+            match res {
+                .Some(js) => {
+                    if st.local_screen_pid == pid {
+                        st.ui.clip_json = js.clone()
+                        st.ui.pending_clip_out = js.clone()
+                        st.ui.modal_text = "Copied channel"
+                        st.ui.modal_is_error = false
+                        st.ui.modal_confirm_rm_ch = -1i32
+                    }
+                    send_s2c(pid, .JsonToClipboard { json: move js })
+                    send_s2c(pid, .ControllerMsg { text: "Copied channel", is_error: false })
+                },
+                .None => {
+                    send_s2c(pid, .ControllerMsg { text: "Channel does not support this!", is_error: true })
+                },
+            }
+        },
+        .PasteConnector { channel, sp, json } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let err: str = paste_connector_json(mut st.world, ci_u.to_u64(), channel.to_u64(), sp, json)
+            if !err.is_empty() {
+                if st.local_screen_pid == pid {
+                    st.ui.modal_text = err.clone()
+                    st.ui.modal_is_error = true
+                    st.ui.modal_confirm_rm_ch = -1i32
+                }
+                send_s2c(pid, .ControllerMsg { text: move err, is_error: true })
+            } else {
+                marrow.Save.mark_dirty()
+            }
+        },
+        .PasteChannel { channel, json } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            let .Some(ci_u) = st.world.ctrl_by_pos.lookup(sess.pos) else { return }
+            let err: str = provide { LiveXnRead(0u8) } { paste_channel_json(mut st.world, ci_u.to_u64(), channel.to_u64(), json) }
+            if !err.is_empty() {
+                if st.local_screen_pid == pid {
+                    st.ui.modal_text = err.clone()
+                    st.ui.modal_is_error = true
+                    st.ui.modal_confirm_rm_ch = -1i32
+                }
+                send_s2c(pid, .ControllerMsg { text: move err, is_error: true })
+            }
+            if st.world.dirty { marrow.Save.mark_dirty() }
+        },
+        .RouterSetPublish { ctrl_pos, channel, name } => {
+            if sess.screen_id != SCREEN_ROUTER { return }
+            if update_router_publish_name(mut st.world, sess.pos, ctrl_pos, channel, name) {
+                marrow.Save.mark_dirty()
+            }
+        },
+        .WirelessSetPublic { public_access } => {
+            if sess.screen_id != SCREEN_WIRELESS_ROUTER { return }
+            let .Some(wi_u) = st.world.wr_by_pos.lookup(sess.pos) else { return }
+            let wi: u64 = wi_u.to_u64()
+            st.world.wireless_routers[wi].public_access = public_access
+            st.world.wireless_routers[wi].counter = 1i32
+            st.world.wireless_version += 1u64
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .ConnectorSetName { name } => {
+            if sess.screen_id != SCREEN_CONNECTOR { return }
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(sess.pos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            st.world.cables[ki].name = truncate_utf8(name, MAX_NAME_BYTES)
+            st.world.dirty = true
+            st.world.rev += 1u64
+            marrow.Save.mark_dirty()
+        },
+        .ConnectorSetSide { face, enabled } => {
+            if sess.screen_id != SCREEN_CONNECTOR || face >= 6u8 { return }
+            let .Some(ki_u) = st.world.cable_by_pos.lookup(sess.pos) else { return }
+            let ki: u64 = ki_u.to_u64()
+            let bit: u8 = 1u8 << face
+            if enabled {
+                st.world.cables[ki].enabled_mask = st.world.cables[ki].enabled_mask | bit
+            } else {
+                st.world.cables[ki].enabled_mask = st.world.cables[ki].enabled_mask & (~bit & 0x3Fu8)
+            }
+            st.world.topo_dirty = true
+            st.world.dirty = true
+            st.world.rev += 1u64
+            sync_cable_state_at(mut st, sess.pos)
+            marrow.Save.mark_dirty()
+        },
+        .FilterModGhost { slot, clear } => {
+            if sess.screen_id != SCREEN_FILTER_MODULE || sess.locked_slot.to_u64() >= PLAYER_INV_SLOTS { return }
+            let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+            let held: ItemStack = inv.slots[sess.locked_slot.to_u64()]
+            if held.key.hash != xn_hash(ITM_FILTER_MODULE) || held.count != 1i64 { return }
+            let fm: FilterModuleData = lookup_filter_module_live(st.world.components, held.key.meta_id)
+            fm.slots[slot.to_u64()] = if clear || ItemStack.is_empty(sess.carried) || !ItemKey.is_valid(sess.carried.key) {
+                ItemKey.empty()
+            } else { sess.carried.key }
+            let mid: u32 = intern_filter_module(mut st.world.components, fm)
+            let _ = set_player_slot_guarded(mut st, pid, sess.locked_slot, ItemStack.new(held.key.hash, mid, 1i64), now_tick)
+            st.world.dirty = true
+            marrow.Save.mark_dirty()
+        },
+        .FilterModFlags { blacklist, damage, components, mod_mode } => {
+            if sess.screen_id != SCREEN_FILTER_MODULE || sess.locked_slot.to_u64() >= PLAYER_INV_SLOTS { return }
+            let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+            let held: ItemStack = inv.slots[sess.locked_slot.to_u64()]
+            if held.key.hash != xn_hash(ITM_FILTER_MODULE) || held.count != 1i64 { return }
+            let fm: FilterModuleData = lookup_filter_module_live(st.world.components, held.key.meta_id)
+            fm.blacklist = blacklist
+            fm.damage = damage
+            fm.components = components
+            fm.mod_mode = mod_mode
+            let mid: u32 = intern_filter_module(mut st.world.components, fm)
+            let _ = set_player_slot_guarded(mut st, pid, sess.locked_slot, ItemStack.new(held.key.hash, mid, 1i64), now_tick)
+            st.world.dirty = true
+            marrow.Save.mark_dirty()
+        },
+        .FilterModTag { add, tag } => {
+            if sess.screen_id != SCREEN_FILTER_MODULE || sess.locked_slot.to_u64() >= PLAYER_INV_SLOTS { return }
+            let t: str = truncate_utf8(tag.trim(), MAX_ID_BYTES)
+            if t.is_empty() { return }
+            let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+            let held: ItemStack = inv.slots[sess.locked_slot.to_u64()]
+            if held.key.hash != xn_hash(ITM_FILTER_MODULE) || held.count != 1i64 { return }
+            let fm: FilterModuleData = lookup_filter_module_live(st.world.components, held.key.meta_id)
+            if add {
+                let dup: bool = false
+                for i in 0u64..fm.tags.len() { if fm.tags[i] == t { dup = true } }
+                if !dup && fm.tags.len() < FILTER_MODULE_MAX_TAGS { fm.tags.push(move t) }
+            } else {
+                let i: u64 = 0u64
+                while i < fm.tags.len() {
+                    if fm.tags[i] == t {
+                        let last: u64 = fm.tags.len() - 1u64
+                        if i != last {
+                            let tail: str = fm.tags.pop() ?? ""
+                            fm.tags[i] = move tail
+                        } else {
+                            let _ = fm.tags.pop() ?? ""
+                        }
+                        break
+                    }
+                    i += 1u64
+                }
+            }
+            let mid: u32 = intern_filter_module(mut st.world.components, fm)
+            let _ = set_player_slot_guarded(mut st, pid, sess.locked_slot, ItemStack.new(held.key.hash, mid, 1i64), now_tick)
+            st.world.dirty = true
+            marrow.Save.mark_dirty()
+        },
+        .HighlightBlock { pos } => {
+            if sess.screen_id != SCREEN_CONTROLLER { return }
+            if st.local_screen_pid == pid {
+                st.render.highlight_pos = pos
+                st.render.highlight_until = st.last_client_tick + HIGHLIGHT_TICKS
+            }
+            send_s2c(pid, .Highlight { pos: pos })
+            send_msg(pid, "The block is now highlighted")
+            close_player_session(mut st, pid, now_tick)
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported Marrow lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// Initializes XNet live state, configuration, and `VCAT` catalog.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<XnStateBox>(new_live_box) else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].world.config = XNetConfig.load()
+    ensure_vcat(mut sl[0u64])
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+    marrow.Core.log(.Info, "xnet ${MOD_VERSION} initialized (upstream ${UPSTREAM_VERSION})")
+}
+
+/// Reloads `xnet.*` configuration keys.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].world.config = XNetConfig.load()
+    sl[0u64].world.tag_cache = Map.new<u64, Vec<u64>>()
+    recompute_router_counts(mut sl[0u64].world)
+    sl[0u64].need_resync_ports = true
+    sl[0u64].world.rev += 1u64
+}
+
+/// Refunds carried stacks, closes screens, unregisters `PortBus` endpoints, and clears mimics.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if marrow.state_try_claim<XnStateBox>() is .Ready { lease } {
+        let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+        let tick: u64 = marrow.Core.tick()
+        let pids: Vec<u32> = Vec.new<u32>()
+        let kv: [u32] = sl[0u64].sessions.keys_view()
+        for i in 0u64..kv.len() { pids.push(kv[i]) }
+        for i in 0u64..pids.len() { close_player_session(mut sl[0u64], pids[i], tick) }
+        unreg_all_ports(mut sl[0u64])
+        let _ = marrow.Gpu.clear_block_mimics()
+        XnUiState.reset_screen(mut sl[0u64].ui)
+        sl[0u64].render = XnRenderState.new()
+        marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+        marrow.state_release<XnStateBox>(move lease)
+    }
+    marrow.state_drop<XnStateBox>()
+}
+
+/// Loads persisted `XNSV` v1 world state and strictly clears transient screen state (no ghost screens).
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<XnStateBox>(new_live_box) else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].sessions = Map.new<u32, PlayerSession>()
+    sl[0u64].local_screen_pid = 0u32
+    sl[0u64].rate = Map.new<u32, RateBucket>()
+    sl[0u64].owned_ports.clear()
+    sl[0u64].pending_swaps = Set.new<Pos3>()
+    sl[0u64].pending_state_sync.clear()
+    sl[0u64].pending_mimics.clear()
+    sl[0u64].pending_pid = 0u32
+    sl[0u64].need_resync_mimics = true
+    sl[0u64].render.highlight_until = 0u64
+    XnUiState.reset_screen(mut sl[0u64].ui)
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+    XNetWorld.clear_world_data(mut sl[0u64].world)
+    sl[0u64].world.config = XNetConfig.load()
+    ensure_vcat(mut sl[0u64])
+
+    let key: u64 = std.hash.xxh64(SAVE_KEY_NAME, 0u64)
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Save.load_blob(key, mut probe[0u64..0u64])
+    if total <= 0i64 { return true }
+    if total.to_u64() > SAVE_MAX_BYTES {
+        marrow.Core.log(.Error, "xnet: save blob exceeds max size (${total}); starting clean")
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != total {
+        marrow.Core.log(.Error, "xnet: short read on save blob (${got}/${total})")
+        return false
+    }
+    match decode_world_save(buf.view_of(), mut sl[0u64].world) {
+        .Ok { .. } => {
+            sl[0u64].need_reintern_components = true
+            sl[0u64].need_resync_ports = true
+            sl[0u64].need_resync_redstone = true
+            sl[0u64].need_resync_mimics = true
+            sl[0u64].need_resync_all_cables = true
+            true
+        },
+        .Err { .. } => {
+            marrow.Core.log(.Error, "xnet: corrupt or incompatible save blob rejected")
+            false
+        },
+    }
+}
+
+/// Saves persisted `XNSV` v1 world state (pinning any JVM-range `meta_id`s first).
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    pin_all_persisted_metas(mut sl[0u64].world)
+    let raw: Vec<u8> = encode_world_save(sl[0u64].world)
+    let key: u64 = std.hash.xxh64(SAVE_KEY_NAME, 0u64)
+    if marrow.Save.save_blob(key, raw.view_of()) {
+        sl[0u64].world.dirty = false
+        true
+    } else {
+        marrow.Core.log(.Error, "xnet: failed to write world save blob")
+        false
+    }
+}
+
+/// Syncs all active facade mimics to a joining player.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    send_all_mimics_to(sl[0u64], ev.player_id)
+}
+
+/// Refunds any carried stack and closes the session when a player disconnects.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    close_player_session(mut sl[0u64], ev.player_id, marrow.Core.tick())
+    let _ = sl[0u64].rate.remove(ev.player_id)
+}
+
+/// Marks topology/wireless refresh on chunk load.
+pub fn on_chunk_load() -> bool needs { marrow.Core } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].world.wireless_version += 1u64
+    sl[0u64].need_resync_mimics = true
+    true
+}
+
+/// Marks wireless refresh on chunk unload.
+pub fn on_chunk_unload() -> bool needs { marrow.Core } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].world.wireless_version += 1u64
+    true
+}
+
+/// Authoritative server tick: flushes pending syncs, ticks wireless routers & all 8-channel controllers.
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return 0u64 }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let tick: u64 = marrow.Core.tick()
+    sl[0u64].last_server_tick = tick
+    // Deferred post-dispatch block events from set_block_flags drain before the next server tick.
+    if !sl[0u64].pending_swaps.is_empty() {
+        sl[0u64].pending_swaps = Set.new<Pos3>()
+    }
+    ensure_vcat(mut sl[0u64])
+
+    if sl[0u64].need_reintern_components {
+        sl[0u64].need_reintern_components = false
+        reintern_all_components(sl[0u64].world)
+    }
+    if sl[0u64].need_resync_ports {
+        sl[0u64].need_resync_ports = false
+        resync_all_ports(mut sl[0u64])
+    }
+    if sl[0u64].need_resync_redstone {
+        sl[0u64].need_resync_redstone = false
+        for i in 0u64..sl[0u64].world.cables.len() {
+            let po: [u8; 6] = sl[0u64].world.cables[i].power_out
+            let any: bool = po[0u64] > 0u8 || po[1u64] > 0u8 || po[2u64] > 0u8 || po[3u64] > 0u8 || po[4u64] > 0u8 || po[5u64] > 0u8
+            if any {
+                let p: Pos3 = sl[0u64].world.cables[i].pos
+                marrow.WorldWrite.redstone_set_sided(p.dim, p.x, p.y, p.z, po, po)
+            }
+        }
+    }
+    if sl[0u64].need_resync_all_cables {
+        sl[0u64].need_resync_all_cables = false
+        for i in 0u64..sl[0u64].world.cables.len() {
+            let p: Pos3 = sl[0u64].world.cables[i].pos
+            sync_cable_state_at(mut sl[0u64], p)
+        }
+        sl[0u64].pending_state_sync.clear()
+    } else if !sl[0u64].pending_state_sync.is_empty() {
+        let q: Vec<Pos3> = std.mem.replace<Vec<Pos3>>(mut sl[0u64].pending_state_sync, Vec.new<Pos3>())
+        for i in 0u64..q.len() {
+            sync_cable_state_at(mut sl[0u64], q[i])
+        }
+    }
+
+    // Also periodically refresh connector arms every 20 ticks when a neighbor mod registers a PortBus endpoint
+    // without emitting a block-change neighbor event, and close out-of-reach sessions.
+    if (tick % 20u64) == 0u64 {
+        for i in 0u64..sl[0u64].world.cables.len() {
+            if CableKind.is_connector(sl[0u64].world.cables[i].kind) {
+                let p: Pos3 = sl[0u64].world.cables[i].pos
+                sync_cable_state_at(mut sl[0u64], p)
+            }
+        }
+        let stale: Vec<u32> = Vec.new<u32>()
+        let kv: [u32] = sl[0u64].sessions.keys_view()
+        for i in 0u64..kv.len() {
+            if sl[0u64].sessions.lookup(kv[i]) is .Some(s) {
+                if s.screen_id != SCREEN_NONE && s.screen_id != SCREEN_FILTER_MODULE && !player_in_reach(kv[i], s.pos) {
+                    stale.push(kv[i])
+                }
+            }
+        }
+        for i in 0u64..stale.len() { close_player_session(mut sl[0u64], stale[i], tick) }
+    }
+
+    provide { LiveXnRead(0u8), LiveXnWrite(0u8) } {
+        tick_world(mut sl[0u64].world)
+    }
+    sync_energy_port_mirrors(mut sl[0u64])
+    refresh_ctrl_cached_blocks(mut sl[0u64], tick, false)
+    if sl[0u64].world.dirty {
+        marrow.Save.mark_dirty()
+    }
+    tick
+}
+
+/// Client tick: flushes facade `Gpu.set_block_mimic` updates and pending local `GuiConfig` open/save/close.
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Gpu, marrow.Ui, marrow.WorldRead, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    sl[0u64].last_client_tick += 1u64
+    flush_client_mimics(mut sl[0u64])
+
+    if sl[0u64].ui.pending_open_config {
+        sl[0u64].ui.pending_open_config = false
+        if !sl[0u64].ui.config_open && marrow.Ui.open_local_screen_ex(SCREEN_CONFIG, marrow.SCREEN_FLAG_ALLOW_OVER_MENU) {
+            sl[0u64].ui.config_open = true
+            sl[0u64].ui.cfg_init = false
+            sync_active_screen_cfg(sl[0u64])
+        }
+    }
+    if sl[0u64].ui.cfg_save_pending {
+        sl[0u64].ui.cfg_save_pending = false
+        let nc: XNetConfig = ui_build_cfg_from_draft(sl[0u64].ui, sl[0u64].world.config)
+        XNetConfig.save(nc)
+        let vals: [i64; 20] = pack_config_vals(nc)
+        let snf: bool = nc.show_non_facaded_while_sneaking
+        let csv: str = XNetConfig.unsided_csv(nc)
+        sl[0u64].world.config = move nc
+        recompute_router_counts(mut sl[0u64].world)
+        sl[0u64].need_resync_ports = true
+        sl[0u64].world.rev += 1u64
+        sl[0u64].ui.outbox.push(C2sPacket {
+            screen_id: SCREEN_CONFIG,
+            screen_rev: 0u32,
+            body: .SaveConfig { cfg_vals: vals, show_non_facaded: snf, unsided_csv: move csv },
+        })
+        flush_ui_outbox(mut sl[0u64])
+    }
+    if sl[0u64].ui.cfg_close_pending {
+        sl[0u64].ui.cfg_close_pending = false
+        sl[0u64].ui.config_open = false
+        sl[0u64].ui.cfg_init = false
+        let _ = marrow.Ui.close_local_screen()
+        sync_active_screen_cfg(sl[0u64])
+    }
+    true
+}
+
+/// Handles two-step `Escape`, `E` close, `Up`/`Down` row nav, and `Ctrl+C`/`Ctrl+V` in `GuiController`.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+
+    let esc_d: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let esc_e: bool = (esc_d && !sl[0u64].ui.prev_esc) || marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+    sl[0u64].ui.prev_esc = esc_d
+
+    let e_d: bool = marrow.Input.key_down(marrow.KEY_E)
+    let e_e: bool = (e_d && !sl[0u64].ui.prev_e) || marrow.Input.key_just_pressed(marrow.KEY_E)
+    sl[0u64].ui.prev_e = e_d
+
+    let up_d: bool = marrow.Input.key_down(marrow.KEY_UP)
+    let up_e: bool = (up_d && !sl[0u64].ui.prev_up) || marrow.Input.key_just_pressed(marrow.KEY_UP)
+    sl[0u64].ui.prev_up = up_d
+
+    let dn_d: bool = marrow.Input.key_down(marrow.KEY_DOWN)
+    let dn_e: bool = (dn_d && !sl[0u64].ui.prev_down) || marrow.Input.key_just_pressed(marrow.KEY_DOWN)
+    sl[0u64].ui.prev_down = dn_d
+
+    let c_d: bool = marrow.Input.key_down(marrow.KEY_C)
+    let c_e: bool = (c_d && !sl[0u64].ui.prev_c) || marrow.Input.key_just_pressed(marrow.KEY_C)
+    sl[0u64].ui.prev_c = c_d
+
+    let v_d: bool = marrow.Input.key_down(marrow.KEY_V)
+    let v_e: bool = (v_d && !sl[0u64].ui.prev_v) || marrow.Input.key_just_pressed(marrow.KEY_V)
+    sl[0u64].ui.prev_v = v_d
+
+    if sl[0u64].ui.config_open {
+        if esc_e {
+            if sl[0u64].ui.text_focused {
+                sl[0u64].ui.request_blur = true
+                sl[0u64].ui.text_focused = false
+            } else {
+                sl[0u64].ui.cfg_close_pending = true
+            }
+        }
+        return
+    }
+
+    let lpid: u32 = sl[0u64].local_screen_pid
+    let sess: PlayerSession = if lpid != 0u32 { sl[0u64].sessions.lookup(lpid) ?? PlayerSession.closed() } else { PlayerSession.closed() }
+    if sess.screen_id == SCREEN_NONE { return }
+
+    if esc_e {
+        if !sl[0u64].ui.modal_text.is_empty() {
+            sl[0u64].ui.modal_text = ""
+            sl[0u64].ui.modal_confirm_rm_ch = -1i32
+        } else if sl[0u64].ui.text_focused {
+            sl[0u64].ui.request_blur = true
+            sl[0u64].ui.text_focused = false
+        } else {
+            sl[0u64].ui.outbox.push(C2sPacket { screen_id: sess.screen_id, screen_rev: sess.screen_rev, body: .CloseScreen })
+        }
+    } else if e_e && !sl[0u64].ui.text_focused {
+        sl[0u64].ui.outbox.push(C2sPacket { screen_id: sess.screen_id, screen_rev: sess.screen_rev, body: .CloseScreen })
+    } else if sess.screen_id == SCREEN_CONTROLLER && !sl[0u64].ui.text_focused && sl[0u64].ui.modal_text.is_empty() {
+        let mods: u8 = marrow.Input.mods_mask()
+        let ctrl: bool = (mods & marrow.MOD_CTRL) != 0u8
+        if ctrl && c_e {
+            if sl[0u64].ui.sel_channel >= 0i32 && sl[0u64].ui.has_sel_conn {
+                sl[0u64].ui.outbox.push(C2sPacket {
+                    screen_id: sess.screen_id,
+                    screen_rev: sess.screen_rev,
+                    body: .CopyConnector { channel: sl[0u64].ui.sel_channel.to_u8(), sp: sl[0u64].ui.sel_conn },
+                })
+            } else {
+                sl[0u64].ui.modal_text = "Nothing selected!"
+                sl[0u64].ui.modal_is_error = true
+            }
+        } else if ctrl && v_e {
+            let ui_tmp: XnUiState = std.mem.replace<XnUiState>(mut sl[0u64].ui, XnUiState.new())
+            ui_trigger_paste_connector(mut ui_tmp, sess, sl[0u64].world.config)
+            sl[0u64].ui = move ui_tmp
+        } else if up_e && sl[0u64].ui.sel_channel >= 0i32 && sl[0u64].ui.sel_row > 0i32 {
+            let nr: i32 = sl[0u64].ui.sel_row - 1i32
+            sl[0u64].ui.sel_row = nr
+            if nr.to_u64() < sl[0u64].ui.cached_blocks.len() {
+                sl[0u64].ui.sel_conn = sl[0u64].ui.cached_blocks[nr.to_u64()].sided_pos
+                sl[0u64].ui.has_sel_conn = true
+            }
+        } else if dn_e && sl[0u64].ui.sel_channel >= 0i32 && sl[0u64].ui.sel_row >= 0i32 {
+            let nr: i32 = sl[0u64].ui.sel_row + 1i32
+            if nr.to_u64() < sl[0u64].ui.cached_blocks.len() {
+                sl[0u64].ui.sel_row = nr
+                sl[0u64].ui.sel_conn = sl[0u64].ui.cached_blocks[nr.to_u64()].sided_pos
+                sl[0u64].ui.has_sel_conn = true
+            }
+        }
+    }
+    flush_ui_outbox(mut sl[0u64])
+}
+
+/// Renders the active XNet GUI screen (never draws onto TitleScreen/PauseScreen/ChatScreen).
+pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let lpid: u32 = sl[0u64].local_screen_pid
+    let sess: PlayerSession = if lpid != 0u32 { sl[0u64].sessions.lookup(lpid) ?? PlayerSession.closed() } else { PlayerSession.closed() }
+    if !sl[0u64].ui.config_open && sess.screen_id == SCREEN_NONE && sl[0u64].ui.pending_clip_out.is_empty() {
+        return false
+    }
+    let inv: PlayerInv = if sess.screen_id == SCREEN_CONTROLLER || sess.screen_id == SCREEN_FILTER_MODULE {
+        read_player_inv(sl[0u64], sess.player_id, sess.carried, sl[0u64].last_server_tick)
+    } else { PlayerInv.empty() }
+    let now_ct: u64 = sl[0u64].last_client_tick
+    let ui_tmp: XnUiState = std.mem.replace<XnUiState>(mut sl[0u64].ui, XnUiState.new())
+    let drew: bool = render_xnet_gui(sl[0u64].world, sess, inv, now_ct, mut ui_tmp)
+    sl[0u64].ui = move ui_tmp
+    flush_ui_outbox(mut sl[0u64])
+    drew
+}
+
+/// Receives and dispatches rate-limited `xnet:c2s` packets on the server.
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return 0u32 }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ch: u64 = marrow.channel_hash(CHAN_C2S)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let tick: u64 = marrow.Core.tick()
+    let handled: u32 = 0u32
+    let iter: u32 = 0u32
+    while iter < 128u32 {
+        let .Some((sender, plen)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if sender == 0u32 || plen.to_u64() > NET_BUF_BYTES { continue }
+        let rb: RateBucket = sl[0u64].rate.lookup(sender) ?? RateBucket { tick: tick, count: 0u32 }
+        if !rate_allow(mut rb, tick) {
+            sl[0u64].rate.insert(sender, rb)
+            continue
+        }
+        sl[0u64].rate.insert(sender, rb)
+        if decode_c2s(buf.view_of()[0u64..plen.to_u64()]) is .Some(pkt) {
+            handle_c2s_packet(mut sl[0u64], sender, pkt, tick)
+            handled += 1u32
+        }
+    }
+    handled
+}
+
+/// Receives `xnet:s2c` packets on the client.
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let any: bool = false
+    let iter: u32 = 0u32
+    while iter < 128u32 {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if plen.to_u64() > NET_BUF_BYTES { continue }
+        if decode_s2c(buf.view_of()[0u64..plen.to_u64()]) is .Some(msg) {
+            any = true
+            match msg {
+                .MimicSet { pos, state_name } => { sl[0u64].pending_mimics.push((pos, move state_name)) },
+                .MimicClearAll => {
+                    sl[0u64].pending_mimics.clear()
+                    sl[0u64].need_resync_mimics = true
+                },
+                .JsonToClipboard { json } => {
+                    sl[0u64].ui.clip_json = json.clone()
+                    sl[0u64].ui.pending_clip_out = move json
+                },
+                .ControllerMsg { text, is_error } => {
+                    sl[0u64].ui.modal_text = move text
+                    sl[0u64].ui.modal_is_error = is_error
+                    sl[0u64].ui.modal_confirm_rm_ch = -1i32
+                },
+                .Highlight { pos } => {
+                    sl[0u64].render.highlight_pos = pos
+                    sl[0u64].render.highlight_until = sl[0u64].last_client_tick + HIGHLIGHT_TICKS
+                },
+                .OpenConfig => { sl[0u64].ui.pending_open_config = true },
+            }
+        }
+    }
+    any
+}
+
+/// Registers newly placed XNet blocks (restoring saved `MCP1` state and syncing adjacent cables).
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let .Some(bk) = block_kind_from_hash(ev.block_hash) else {
+        // Non-XNet block placed next to a connector: refresh adjacent connector arms.
+        queue_sync_around(mut sl[0u64], pos)
+        return false
+    }
+
+    let is_player_place: bool = ev.item_hash == xn_hash(BlockKind.path(bk))
+    if !is_player_place && sl[0u64].pending_swaps.contains(pos) {
+        let _ = sl[0u64].pending_swaps.remove(pos)
+        if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+            let ms: str = sl[0u64].world.cables[ki_u.to_u64()].mimic_state.clone()
+            if !ms.is_empty() { broadcast_mimic(mut sl[0u64], pos, ms) }
+            let po: [u8; 6] = sl[0u64].world.cables[ki_u.to_u64()].power_out
+            marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, po, po)
+        }
+        queue_sync_around(mut sl[0u64], pos)
+        return true
+    }
+
+    let raw_sn: str = read_state_name_live(pos)
+    let facing: u8 = face_from_name(parse_block_state_prop(raw_sn, "facing")) ?? (
+        if ev.face < 6u8 {
+            if !is_player_place { ev.face } else { face_opposite(ev.face) }
+        } else { FACE_NORTH }
+    )
+    let owner: Uuid128 = if is_player_place { player_uuid_of(ev.player_id) } else { Uuid128.zero() }
+    let patch_o: Option<component.ComponentPatch> = if ev.meta_id != 0u32 {
+        lookup_patch_live(sl[0u64].world.components, ev.meta_id)
+    } else { .None }
+
+    match bk {
+        .Cable { kind, color } => {
+            // Avoid clobbering a node already placed by `/xnet testsetup` on non-player echo.
+            if !is_player_place {
+                if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ei) {
+                    let ek: CableKind = sl[0u64].world.cables[ei.to_u64()].kind
+                    let ec: CableColor = sl[0u64].world.cables[ei.to_u64()].color
+                    if ek == kind && ec == color {
+                        queue_sync_around(mut sl[0u64], pos)
+                        return true
+                    }
+                }
+            }
+            let pref_cid: u32 = 0u32
+            let saved_name: str = ""
+            let saved_mask: u8 = 0x3Fu8
+            let saved_en: i64 = 0i64
+            if patch_o is .Some(p) {
+                let cm: ConnectorItemMeta = patch_connector_meta(p)
+                pref_cid = cm.consumer_id
+                saved_name = cm.name
+                saved_mask = cm.enabled_mask
+                saved_en = cm.energy
+            }
+            let _ = place_cable(mut sl[0u64].world, pos, kind, color, pref_cid)
+            if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+                let ki: u64 = ki_u.to_u64()
+                sl[0u64].world.cables[ki].name = move saved_name
+                sl[0u64].world.cables[ki].enabled_mask = saved_mask
+                if CableKind.is_connector(kind) {
+                    let cap: i64 = XNetConfig.max_rf_buf(sl[0u64].world.config, kind == .AdvancedConnector)
+                    sl[0u64].world.cables[ki].energy = clamp_i64(saved_en, 0i64, cap)
+                    reg_port(mut sl[0u64], pos, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap)
+                    let pin: u8 = provide { LiveXnRead(0u8) } { XnRead.redstone_input_at(pos) }
+                    sl[0u64].world.cables[ki].power_in = pin
+                }
+            }
+        },
+        .Controller => {
+            if !is_player_place && sl[0u64].world.ctrl_by_pos.contains(pos) {
+                queue_sync_around(mut sl[0u64], pos)
+                return true
+            }
+            let _ = place_controller(mut sl[0u64].world, pos, facing)
+            if sl[0u64].world.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+                let ci: u64 = ci_u.to_u64()
+                if patch_o is .Some(p) {
+                    if patch_controller_meta(p) is .Some(cm) {
+                        sl[0u64].world.controllers[ci].energy = clamp_i64(cm.energy, 0i64, sl[0u64].world.config.controller_max_rf)
+                        sl[0u64].world.controllers[ci].colors = cm.colors
+                        sl[0u64].world.controllers[ci].filter_slots = cm.filter_slots
+                        sl[0u64].world.controllers[ci].channels = cm.channels
+                    }
+                }
+                let cap: i64 = sl[0u64].world.config.controller_max_rf
+                reg_port(mut sl[0u64], pos, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap)
+                reg_port(mut sl[0u64], pos, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 4i64)
+            }
+        },
+        .Router => {
+            if !is_player_place && sl[0u64].world.router_by_pos.contains(pos) {
+                queue_sync_around(mut sl[0u64], pos)
+                return true
+            }
+            let _ = place_router(mut sl[0u64].world, pos, facing, owner)
+            if sl[0u64].world.router_by_pos.lookup(pos) is .Some(ri_u) {
+                if patch_o is .Some(p) {
+                    sl[0u64].world.routers[ri_u.to_u64()].mappings = patch_router_mappings(p)
+                }
+            }
+        },
+        .WirelessRouter => {
+            if !is_player_place && sl[0u64].world.wr_by_pos.contains(pos) {
+                queue_sync_around(mut sl[0u64], pos)
+                return true
+            }
+            let _ = place_wireless_router(mut sl[0u64].world, pos, facing, owner)
+            if sl[0u64].world.wr_by_pos.lookup(pos) is .Some(wi_u) {
+                let wi: u64 = wi_u.to_u64()
+                if patch_o is .Some(p) {
+                    let (pa, en) = patch_wireless_meta(p)
+                    sl[0u64].world.wireless_routers[wi].public_access = pa
+                    sl[0u64].world.wireless_routers[wi].energy = clamp_i64(en, 0i64, sl[0u64].world.config.wireless_router_max_rf)
+                }
+                let cap: i64 = sl[0u64].world.config.wireless_router_max_rf
+                reg_port(mut sl[0u64], pos, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap)
+            }
+        },
+        .AntennaBase | .Antenna | .AntennaDish => {
+            // Promptly re-check any Wireless Router 1..3 blocks below.
+            for dy in 1i32..=3i32 {
+                let wp: Pos3 = pos3(pos.dim, pos.x, pos.y - dy, pos.z)
+                if sl[0u64].world.wr_by_pos.lookup(wp) is .Some(wi) {
+                    sl[0u64].world.wireless_routers[wi.to_u64()].counter = 1i32
+                }
+            }
+        },
+        _ => {},
+    }
+
+    rebuild_topology(mut sl[0u64].world)
+    queue_sync_around(mut sl[0u64], pos)
+    marrow.Save.mark_dirty()
+    true
+}
+
+/// Suppresses local 1-frame client break flicker when peeling a Facade off a cable/connector.
+pub fn on_client_block_break(ev: marrow.ClientBlockBreakEvent) needs { marrow.Core } {
+    if ev.block_hash != xn_hash(BLK_FACADE) { return }
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki) {
+        if CableNode.is_facaded(sl[0u64].world.cables[ki.to_u64()]) {
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+/// Handles breaking XNet blocks: peels Facade leaving cable/connector intact, or drops stateful `MCP1` items atomically.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let tick: u64 = marrow.Core.tick()
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let committed: bool = (ev.flags & EV_FLAG_COMMITTED) != 0u32
+    let can_harvest: bool = (ev.flags & marrow.EV_FLAG_CAN_HARVEST) != 0u32
+
+    // Ignore self-triggered committed removal from facade/upgrade block swaps.
+    if committed && sl[0u64].pending_swaps.contains(pos) {
+        return false
+    }
+
+    // 1. Cable / Connector / Facaded cable-or-connector.
+    if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+        let ki: u64 = ki_u.to_u64()
+        let mimic: str = sl[0u64].world.cables[ki].mimic_state.clone()
+        if committed {
+            let ck: CableKind = sl[0u64].world.cables[ki].kind
+            let cc: CableColor = sl[0u64].world.cables[ki].color
+            let want_id: str = if !mimic.is_empty() { "xnet:facade" } else { "xnet:${cable_path(ck, cc)}" }
+            let live_id: str = parse_block_state_id(read_state_name_live(pos))
+            if live_id == want_id {
+                return false
+            }
+        }
+        // Player breaking a facaded cable/connector peels ONLY the facade (matching upstream)!
+        if !committed && !mimic.is_empty() {
+            marrow.Core.cancel_event()
+            let kind: CableKind = sl[0u64].world.cables[ki].kind
+            let col: CableColor = sl[0u64].world.cables[ki].color
+            let sides: [ConnType; 6] = sl[0u64].world.cables[ki].sides
+            let wl: bool = sl[0u64].world.cables[ki].waterlogged
+            let po: [u8; 6] = sl[0u64].world.cables[ki].power_out
+            sl[0u64].world.cables[ki].mimic_state = ""
+            if mimic != "xnet:facade" {
+                if marrow.WorldRead.block_state_id(mimic) is .Some(msid) {
+                    let _ = marrow.WorldWrite.level_event(pos.dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, pos.x, pos.y, pos.z, msid)
+                }
+            }
+            broadcast_mimic(mut sl[0u64], pos, "")
+            let restore_sn: str = cable_block_state_name(kind, col, sides, wl)
+            if marrow.WorldRead.block_state_id(restore_sn) is .Some(rsid) {
+                let _ = sl[0u64].pending_swaps.insert(pos)
+                let ok: bool = marrow.WorldWrite.set_block_flags(pos.dim, pos.x, pos.y, pos.z, rsid,
+                    marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+                if !ok { let _ = sl[0u64].pending_swaps.remove(pos) }
+            }
+            if CableKind.is_connector(kind) {
+                marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, po, po)
+            }
+            if !creative {
+                let mid: u32 = if mimic == "xnet:facade" { 0u32 } else { intern_facade_mimic(mut sl[0u64].world.components, mimic) }
+                drop_stack_safe(sl[0u64], pos, ItemStack.new(xn_hash(BLK_FACADE), mid, 1i64))
+            }
+            queue_sync_around(mut sl[0u64], pos)
+            sl[0u64].world.dirty = true
+            sl[0u64].world.rev += 1u64
+            marrow.Save.mark_dirty()
+            return true
+        }
+
+        // Full removal of cable/connector.
+        close_sessions_at(mut sl[0u64], pos, tick)
+        unreg_ports_at(mut sl[0u64], pos)
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
+        if !mimic.is_empty() { broadcast_mimic(mut sl[0u64], pos, "") }
+        if remove_cable(mut sl[0u64].world, pos) is .Some(rem) {
+            if !committed && !creative && CableKind.is_connector(rem.kind) {
+                let mid: u32 = intern_connector_meta(mut sl[0u64].world.components, rem)
+                if mid != 0u32 {
+                    marrow.Core.suppress_vanilla_drops()
+                    drop_stack_safe(sl[0u64], pos, ItemStack.new(xn_hash(cable_path(rem.kind, rem.color)), mid, 1i64))
+                }
+            }
+        }
+        rebuild_topology(mut sl[0u64].world)
+        queue_sync_around(mut sl[0u64], pos)
+        marrow.Save.mark_dirty()
+        return true
+    }
+
+    // 2. Controller.
+    if sl[0u64].world.ctrl_by_pos.contains(pos) {
+        close_sessions_at(mut sl[0u64], pos, tick)
+        unreg_ports_at(mut sl[0u64], pos)
+        if remove_controller(mut sl[0u64].world, pos) is .Some(rem) {
+            if !committed && !creative && can_harvest && controller_has_state(rem) {
+                let mid: u32 = intern_controller_meta(mut sl[0u64].world.components, rem)
+                if mid != 0u32 {
+                    marrow.Core.suppress_vanilla_drops()
+                    drop_stack_safe(sl[0u64], pos, ItemStack.new(xn_hash(BLK_CONTROLLER), mid, 1i64))
+                } else {
+                    // Oversized controller: drop filter modules so nothing is ever voided.
+                    for i in 0u64..CTRL_FILTER_SLOTS {
+                        drop_stack_safe(sl[0u64], pos, rem.filter_slots[i])
+                    }
+                }
+            } else if committed || (!creative && !can_harvest) {
+                for i in 0u64..CTRL_FILTER_SLOTS {
+                    drop_stack_safe(sl[0u64], pos, rem.filter_slots[i])
+                }
+            }
+        }
+        rebuild_topology(mut sl[0u64].world)
+        queue_sync_around(mut sl[0u64], pos)
+        marrow.Save.mark_dirty()
+        return true
+    }
+
+    // 3. Router.
+    if sl[0u64].world.router_by_pos.contains(pos) {
+        close_sessions_at(mut sl[0u64], pos, tick)
+        if remove_router(mut sl[0u64].world, pos) is .Some(rem) {
+            if !committed && !creative && can_harvest && !rem.mappings.is_empty() {
+                let mid: u32 = intern_router_meta(mut sl[0u64].world.components, rem)
+                if mid != 0u32 {
+                    marrow.Core.suppress_vanilla_drops()
+                    drop_stack_safe(sl[0u64], pos, ItemStack.new(xn_hash(BLK_ROUTER), mid, 1i64))
+                }
+            }
+        }
+        rebuild_topology(mut sl[0u64].world)
+        queue_sync_around(mut sl[0u64], pos)
+        marrow.Save.mark_dirty()
+        return true
+    }
+
+    // 4. Wireless Router.
+    if sl[0u64].world.wr_by_pos.contains(pos) {
+        close_sessions_at(mut sl[0u64], pos, tick)
+        unreg_ports_at(mut sl[0u64], pos)
+        if remove_wireless_router(mut sl[0u64].world, pos) is .Some(rem) {
+            if !committed && !creative && can_harvest && (rem.public_access || rem.energy > 0i64) {
+                let mid: u32 = intern_wireless_meta(mut sl[0u64].world.components, rem)
+                if mid != 0u32 {
+                    marrow.Core.suppress_vanilla_drops()
+                    drop_stack_safe(sl[0u64], pos, ItemStack.new(xn_hash(BLK_WIRELESS_ROUTER), mid, 1i64))
+                }
+            }
+        }
+        rebuild_topology(mut sl[0u64].world)
+        queue_sync_around(mut sl[0u64], pos)
+        marrow.Save.mark_dirty()
+        return true
+    }
+
+    // 5. Antenna or neighbor block broken.
+    for dy in 1i32..=3i32 {
+        let wp: Pos3 = pos3(pos.dim, pos.x, pos.y - dy, pos.z)
+        if sl[0u64].world.wr_by_pos.lookup(wp) is .Some(wi) {
+            sl[0u64].world.wireless_routers[wi.to_u64()].counter = 1i32
+        }
+    }
+    queue_sync_around(mut sl[0u64], pos)
+    false
+}
+
+/// Handles right-clicking XNet blocks (opens Controller, Router, Wireless Router, or Connector GUI).
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return false }
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    // Let facade & connector_upgrade be handled by on_item_action; allow sneak-placing blocks against machines.
+    if ev.item_hash == xn_hash(BLK_FACADE) || ev.item_hash == xn_hash(ITM_CONNECTOR_UPGRADE) {
+        return false
+    }
+    if sneaking && ev.item_hash != 0u64 { return false }
+
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let tick: u64 = marrow.Core.tick()
+    ensure_vcat(mut sl[0u64])
+    ensure_topology(mut sl[0u64].world)
+
+    if sl[0u64].world.ctrl_by_pos.contains(pos) {
+        open_player_session(mut sl[0u64], ev.player_id, SCREEN_CONTROLLER, pos, NO_SLOT, tick)
+        marrow.Core.cancel_event()
+        return true
+    }
+    if sl[0u64].world.router_by_pos.contains(pos) {
+        open_player_session(mut sl[0u64], ev.player_id, SCREEN_ROUTER, pos, NO_SLOT, tick)
+        marrow.Core.cancel_event()
+        return true
+    }
+    if sl[0u64].world.wr_by_pos.contains(pos) {
+        open_player_session(mut sl[0u64], ev.player_id, SCREEN_WIRELESS_ROUTER, pos, NO_SLOT, tick)
+        marrow.Core.cancel_event()
+        return true
+    }
+    if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki) {
+        if CableKind.is_connector(sl[0u64].world.cables[ki.to_u64()].kind) {
+            open_player_session(mut sl[0u64], ev.player_id, SCREEN_CONNECTOR, pos, NO_SLOT, tick)
+            marrow.Core.cancel_event()
+            return true
+        }
+    }
+    false
+}
+
+/// Handles `xnet:facade`, `xnet:connector_upgrade`, and `xnet:filter_module` item actions.
+pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let is_use_first: bool = (ev.flags & marrow.EV_FLAG_USE_FIRST) != 0u32
+    if !marrow.event_is_plain_item_use(ev) && !is_use_first { return 0u16 }
+    if ev.player_id == 0u32 { return 0u16 }
+
+    let h_fac: u64 = xn_hash(BLK_FACADE)
+    let h_upg: u64 = xn_hash(ITM_CONNECTOR_UPGRADE)
+    let h_fm: u64 = xn_hash(ITM_FILTER_MODULE)
+    if ev.item_hash != h_fac && ev.item_hash != h_upg && ev.item_hash != h_fm { return 0u16 }
+
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return 0u16 }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    ensure_vcat(mut sl[0u64])
+
+    let pid: u32 = ev.player_id
+    let tick: u64 = marrow.Core.tick()
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let offhand: bool = (ev.flags & EV_FLAG_OFFHAND) != 0u32
+    let on_block: bool = ev.block_state_id != 0u32 && ev.face < 6u8
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let slot: u16 = if offhand { PLAYER_OFFHAND_SLOT } else { marrow.WorldRead.player_selected_slot(pid.to_u64()).to_u16() }
+    if slot.to_u64() >= PLAYER_INV_SLOTS { return 0u16 }
+    let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+    let held: ItemStack = inv.slots[slot.to_u64()]
+    if held.key.hash != ev.item_hash || held.count <= 0i64 { return 0u16 }
+
+    // 1. Facade: apply to cable/connector, or copy mimic from any non-air block / existing facade.
+    if ev.item_hash == h_fac {
+        if !on_block { return 0u16 }
+        if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+            let ki: u64 = ki_u.to_u64()
+            let cur_m: str = sl[0u64].world.cables[ki].mimic_state.clone()
+            if cur_m.is_empty() {
+                let item_m: str = lookup_mimic_live(sl[0u64].world.components, held.key.meta_id)
+                let store_m: str = if item_m.is_empty() { "xnet:facade" } else { item_m }
+                let po: [u8; 6] = sl[0u64].world.cables[ki].power_out
+                let is_conn: bool = CableKind.is_connector(sl[0u64].world.cables[ki].kind)
+                sl[0u64].world.cables[ki].mimic_state = store_m.clone()
+                if marrow.WorldRead.block_state_id("xnet:facade") is .Some(fsid) {
+                    let _ = sl[0u64].pending_swaps.insert(pos)
+                    let ok: bool = marrow.WorldWrite.set_block_flags(pos.dim, pos.x, pos.y, pos.z, fsid,
+                        marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+                    if !ok { let _ = sl[0u64].pending_swaps.remove(pos) }
+                }
+                if is_conn {
+                    marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, po, po)
+                }
+                broadcast_mimic(mut sl[0u64], pos, store_m)
+                queue_sync_around(mut sl[0u64], pos)
+                if !creative {
+                    let _ = set_player_slot_guarded(mut sl[0u64], pid, slot,
+                        ItemStack.new(held.key.hash, held.key.meta_id, held.count - 1i64), tick)
+                }
+                let sp: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+                marrow.WorldWrite.play_sound(mc_hash("block.metal.place"), 0u64, pos.dim, sp, 1.0f32, 0.8f32, 0u16)
+                sl[0u64].world.dirty = true
+                sl[0u64].world.rev += 1u64
+                marrow.Save.mark_dirty()
+            } else if cur_m != "xnet:facade" {
+                let mid: u32 = intern_facade_mimic(mut sl[0u64].world.components, cur_m)
+                if mid != 0u32 {
+                    let _ = set_player_slot_guarded(mut sl[0u64], pid, slot, ItemStack.new(h_fac, mid, held.count), tick)
+                    let bid: str = parse_block_state_id(cur_m)
+                    let nm: str = pretty_block_id(bid)
+                    send_msg(pid, "Facade is now mimicking ${nm}")
+                }
+            }
+            marrow.Core.cancel_event()
+            return 1u16
+        }
+        // Copy mimic from targeted block.
+        let buf: [u8; 256] = [0u8; 256]
+        let n: i64 = marrow.WorldRead.block_state_name(ev.block_state_id, mut buf)
+        let sn: str = if n > 0i64 && n.to_u64() <= 256u64 {
+            std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+        } else { read_state_name_live(pos) }
+        let bid: str = parse_block_state_id(sn)
+        if !bid.is_empty() && bid != "minecraft:air" && bid != "minecraft:cave_air" && bid != "minecraft:void_air" && bid != "xnet:facade" {
+            let mid: u32 = intern_facade_mimic(mut sl[0u64].world.components, sn)
+            if mid != 0u32 {
+                let _ = set_player_slot_guarded(mut sl[0u64], pid, slot, ItemStack.new(h_fac, mid, held.count), tick)
+                let nm0: str = ItemCatalog.name_of(sl[0u64].world.catalog, prim.id_hash_full(bid))
+                let nm: str = if nm0.starts_with("Item #") { pretty_block_id(bid) } else { nm0 }
+                send_msg(pid, "Facade is now mimicking ${nm}")
+                sl[0u64].world.dirty = true
+                marrow.Save.mark_dirty()
+            }
+        }
+        marrow.Core.cancel_event()
+        return 1u16
+    }
+
+    // 2. Connector Upgrade Kit.
+    if ev.item_hash == h_upg {
+        if !on_block { return 0u16 }
+        let rc: u8 = upgrade_connector_in_place(mut sl[0u64].world, pos)
+        if rc == 2u8 {
+            if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+                let ki: u64 = ki_u.to_u64()
+                let col: CableColor = sl[0u64].world.cables[ki].color
+                let sides: [ConnType; 6] = sl[0u64].world.cables[ki].sides
+                let wl: bool = sl[0u64].world.cables[ki].waterlogged
+                let po: [u8; 6] = sl[0u64].world.cables[ki].power_out
+                if !CableNode.is_facaded(sl[0u64].world.cables[ki]) {
+                    let nsn: str = cable_block_state_name(.AdvancedConnector, col, sides, wl)
+                    if marrow.WorldRead.block_state_id(nsn) is .Some(nsid) {
+                        let _ = sl[0u64].pending_swaps.insert(pos)
+                        let ok: bool = marrow.WorldWrite.set_block_flags(pos.dim, pos.x, pos.y, pos.z, nsid,
+                            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+                        if !ok { let _ = sl[0u64].pending_swaps.remove(pos) }
+                    }
+                    marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, po, po)
+                }
+                let cap: i64 = sl[0u64].world.config.max_rf_advanced_connector
+                reg_port(mut sl[0u64], pos, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap)
+            }
+            if !creative {
+                let _ = set_player_slot_guarded(mut sl[0u64], pid, slot,
+                    ItemStack.new(h_upg, held.key.meta_id, held.count - 1i64), tick)
+            }
+            rebuild_topology(mut sl[0u64].world)
+            queue_sync_around(mut sl[0u64], pos)
+            send_msg(pid, "§aConnector was upgraded")
+            marrow.Save.mark_dirty()
+        } else if rc == 1u8 {
+            send_msg(pid, "§eThis connector is already advanced!")
+        } else {
+            send_msg(pid, "§cUse this item on a connector to upgrade it!")
+        }
+        marrow.Core.cancel_event()
+        return 1u16
+    }
+
+    // 3. Filter Module: sneak-RMB container copies items; RMB opens GuiFilterModule.
+    if ev.item_hash == h_fm {
+        if on_block && sneaking {
+            let slots: [ExtItemSlot; 64] = [ExtItemSlot { raw_slot: 0u16, stack: ItemStack.empty() }; 64]
+            let n: u32 = provide { LiveXnRead(0u8) } { XnRead.read_item_slots(pos, FACE_NONE, mut slots) }
+            if n > 0u32 {
+                let fm: FilterModuleData = lookup_filter_module_live(sl[0u64].world.components, held.key.meta_id)
+                let added: u32 = 0u32
+                for i in 0u64..n.to_u64() {
+                    let st_i: ItemStack = slots[i].stack
+                    if ItemStack.is_empty(st_i) || !ItemKey.is_valid(st_i.key) { continue }
+                    let dup: bool = false
+                    for j in 0u64..FILTER_MODULE_SLOTS {
+                        if fm.slots[j].hash == st_i.key.hash && (!fm.components || fm.slots[j].meta_id == st_i.key.meta_id) {
+                            dup = true
+                            break
+                        }
+                    }
+                    if dup { continue }
+                    for j in 0u64..FILTER_MODULE_SLOTS {
+                        if fm.slots[j].hash == 0u64 {
+                            fm.slots[j] = st_i.key
+                            added += 1u32
+                            break
+                        }
+                    }
+                }
+                let mid: u32 = intern_filter_module(mut sl[0u64].world.components, fm)
+                let _ = set_player_slot_guarded(mut sl[0u64], pid, slot, ItemStack.new(h_fm, mid, 1i64), tick)
+                send_msg(pid, "Copied ${added} item(s) into Filter Module")
+                marrow.Save.mark_dirty()
+                marrow.Core.cancel_event()
+                return 1u16
+            }
+        }
+        open_player_session(mut sl[0u64], pid, SCREEN_FILTER_MODULE, player_block_pos(pid), slot, tick)
+        marrow.Core.cancel_event()
+        return SCREEN_FILTER_MODULE
+    }
+    0u16
+}
+
+/// Extended hook `.BlockEvent`: updates connector redstone input (`pulse_counter`) and queues arm sync.
+pub fn on_block_event() needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(ev) = marrow.WorldWrite.block_event() else { return }
+    if ev.kind != marrow.BEV_NEIGHBOR_CHANGED { return }
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki_u) {
+        let ki: u64 = ki_u.to_u64()
+        if CableKind.is_connector(sl[0u64].world.cables[ki].kind) {
+            connector_set_power_in(mut sl[0u64].world, ki, ev.aux)
+        }
+        queue_sync_pos(mut sl[0u64], pos)
+    } else if sl[0u64].world.ctrl_by_pos.contains(pos) || sl[0u64].world.router_by_pos.contains(pos) {
+        sl[0u64].world.topo_dirty = true
+        sl[0u64].world.rev += 1u64
+    } else if sl[0u64].world.wr_by_pos.lookup(pos) is .Some(wi) {
+        sl[0u64].world.wireless_routers[wi.to_u64()].counter = 1i32
+        sl[0u64].world.topo_dirty = true
+    }
+}
+
+/// Extended hook `.PortIo`: serves `PORT_DOMAIN_ENERGY` (Controller, Wireless Router, Connector)
+/// and `PORT_DOMAIN_ITEM` (Controller's 4 Filter Module slots).
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let pos: Pos3 = pos3(req.dim, req.x, req.y, req.z)
+    let rh: u64 = energy_res_hash()
+
+    if req.domain == marrow.PORT_DOMAIN_ENERGY {
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let (ok, amt, cap): (bool, i64, i64) = if sl[0u64].world.ctrl_by_pos.lookup(pos) is .Some(ci) {
+                (true, sl[0u64].world.controllers[ci.to_u64()].energy, sl[0u64].world.config.controller_max_rf)
+            } else if sl[0u64].world.wr_by_pos.lookup(pos) is .Some(wi) {
+                (true, sl[0u64].world.wireless_routers[wi.to_u64()].energy, sl[0u64].world.config.wireless_router_max_rf)
+            } else if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki) {
+                let k: u64 = ki.to_u64()
+                if CableKind.is_connector(sl[0u64].world.cables[k].kind) {
+                    let en: i64 = sl[0u64].world.cables[k].energy
+                    let kk: CableKind = sl[0u64].world.cables[k].kind
+                    let adv: bool = kk == .AdvancedConnector
+                    let mcap: i64 = XNetConfig.max_rf_buf(sl[0u64].world.config, adv)
+                    (true, en, mcap)
+                } else { (false, 0i64, 0i64) }
+            } else { (false, 0i64, 0i64) }
+            if ok && req.slot_start == 0u32 {
+                let sv: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
+                    resource_hash: rh, amount: amt, capacity: cap, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC,
+                }]
+                let _ = marrow.port_io_reply_slots(1u32, sv)
+            } else {
+                let _ = marrow.port_io_reply_amount(if ok { 1i64 } else { 0i64 })
+            }
+            return
+        }
+        if req.op == marrow.PORT_IO_OP_INSERT {
+            let moved: i64 = if sl[0u64].world.ctrl_by_pos.lookup(pos) is .Some(ci) {
+                controller_receive_energy(mut sl[0u64].world, ci.to_u64(), req.amount, req.simulate)
+            } else if sl[0u64].world.wr_by_pos.lookup(pos) is .Some(wi) {
+                wireless_receive_energy(mut sl[0u64].world, wi.to_u64(), req.amount, req.simulate)
+            } else if sl[0u64].world.cable_by_pos.lookup(pos) is .Some(ki) {
+                connector_receive_energy(mut sl[0u64].world, ki.to_u64(), req.query_face, req.amount, req.simulate)
+            } else { 0i64 }
+            if moved > 0i64 && !req.simulate { marrow.Save.mark_dirty() }
+            let _ = marrow.port_io_reply_amount(moved)
+            return
+        }
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+
+    if req.domain == marrow.PORT_DOMAIN_ITEM {
+        let .Some(ci_u) = sl[0u64].world.ctrl_by_pos.lookup(pos) else {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return
+        }
+        let ci: u64 = ci_u.to_u64()
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let out: Vec<marrow.PortSlotView> = Vec.with_capacity<marrow.PortSlotView>(4u64)
+            let start: u64 = req.slot_start.to_u64()
+            for i in start..CTRL_FILTER_SLOTS {
+                let s: ItemStack = sl[0u64].world.controllers[ci].filter_slots[i]
+                out.push(marrow.PortSlotView {
+                    resource_hash: s.key.hash,
+                    amount: s.count,
+                    capacity: 1i64,
+                    meta_id: s.key.meta_id,
+                    flags: marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED,
+                })
+            }
+            let _ = marrow.port_io_reply_slots(4u32, out.view_of())
+            return
+        }
+        let key: ItemKey = ItemKey { hash: req.resource_hash, meta_id: req.meta_id }
+        if req.op == marrow.PORT_IO_OP_INSERT {
+            let k2: ItemKey = if !req.simulate && key.meta_id != 0u32 && key.meta_id < component.BLOOD_META_ID_MIN {
+                ItemKey { hash: key.hash, meta_id: pin_meta_into_table(mut sl[0u64].world.components, key.meta_id) }
+            } else { key }
+            let moved: i64 = provide { LiveXnWrite(0u8) } { any_item_insert(mut sl[0u64].world, pos, FACE_NONE, k2, req.amount, req.simulate) }
+            if moved > 0i64 && !req.simulate { marrow.Save.mark_dirty() }
+            let _ = marrow.port_io_reply_amount(moved)
+            return
+        }
+        if req.op == marrow.PORT_IO_OP_EXTRACT {
+            let rs: u16 = if req.slot_start < 4u32 { req.slot_start.to_u16() } else { marrow.STORAGE_SLOT_ANY }
+            let moved: i64 = provide { LiveXnWrite(0u8) } { any_item_extract(mut sl[0u64].world, pos, FACE_NONE, rs, key, req.amount, req.simulate) }
+            if moved > 0i64 && !req.simulate { marrow.Save.mark_dirty() }
+            let _ = marrow.port_io_reply_amount(moved)
+            return
+        }
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+}
+
+/// Renders x-ray cable wireframes (when holding a cable/connector/facade) and 5-second block highlights.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return 0u32 }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let pid: u32 = local_player_id()
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let held_h: u64 = if sel <= 8u32 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, sel.to_u16())
+        ItemCatalog.stack_from_handle(sl[0u64].world.catalog, sh).key.hash
+    } else { 0u64 }
+    let (_ok, _cr, sneaking) = player_status(pid)
+    let now_ct: u64 = sl[0u64].last_client_tick
+    let rs_tmp: XnRenderState = std.mem.replace<XnRenderState>(mut sl[0u64].render, XnRenderState.new())
+    let draws: u32 = submit_world_overlays(mut rs_tmp, sl[0u64].world, held_h, sneaking, now_ct)
+    sl[0u64].render = move rs_tmp
+    draws
+}
+
+/// Handles `/xnet <config|check|rebuild|dump|testsetup [x y z]>`.
+pub fn on_command_exec() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let cmd: marrow.CommandEvent = marrow.current_command_event()
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return false }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let out: CmdOutcome = execute_xnet_command(mut sl[0u64].world, cmd)
+    if !out.handled { return false }
+    for i in 0u64..out.messages.len() {
+        send_msg(cmd.sender_id, out.messages[i])
+    }
+    if out.open_config {
+        sl[0u64].ui.pending_open_config = true
+        send_s2c(cmd.sender_id, .OpenConfig)
+    }
+    if out.resync_world {
+        sl[0u64].need_resync_ports = true
+        sl[0u64].need_resync_all_cables = true
+        marrow.Save.mark_dirty()
+    }
+    marrow.Core.cancel_event()
+    true
+}
+
+/// Opens `GuiConfig` when Mod Menu fires `SCREEN_EVENT_OPEN_CONFIG` targeting `xnet`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    let target: str = marrow.Core.command_text()
+    let is_self: bool = target.is_empty() || target == MOD_ID || ev.target_mod_hash == std.hash.xxh64(MOD_ID, 0u64)
+    if !is_self { return }
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+    let flags: u32 = if in_world {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU
+    } else {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+    }
+    if marrow.Ui.open_local_screen_ex(SCREEN_CONFIG, flags) {
+        sl[0u64].ui.config_open = true
+        sl[0u64].ui.cfg_init = false
+    }
+}
+
+priv fn tip_line(s: str, rgba: u32) needs { marrow.Ui } {
+    let _ = marrow.Ui.tooltip_add_line(s, rgba, 0u8)
+}
+
+/// Provides all upstream XNet item/block tooltips (including `<Press Shift>` and `Facade` `Mimicking:`).
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || ctx.item_hash == 0u64 { return }
+    let h: u64 = ctx.item_hash
+    let bk_o: Option<BlockKind> = block_kind_from_hash(h)
+    let is_upg: bool = h == xn_hash(ITM_CONNECTOR_UPGRADE)
+    let is_fm: bool = h == xn_hash(ITM_FILTER_MODULE)
+    if bk_o.is_none() && !is_upg && !is_fm { return }
+
+    let .Ready { lease } = marrow.state_try_claim<XnStateBox>() else { return }
+    defer marrow.state_release<XnStateBox>(move lease)
+    let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+    let green: u32 = 0x55FF_55FFu32
+    let gold: u32 = 0xFFAA_00FFu32
+    let gray: u32 = 0xAAAA_AAFFu32
+    let aqua: u32 = 0x55FF_FFFFu32
+    let blue: u32 = 0x5599_FFFFu32
+
+    if is_upg {
+        tip_line("Right click on a normal connector", blue)
+        tip_line("to upgrade it to an advanced connector", blue)
+        return
+    }
+    if is_fm {
+        tip_line("Reusable item filter for Controller slots 1-4", green)
+        tip_line("Right click to configure. Sneak-RMB container to copy", gold)
+        if ctx.meta_id != 0u32 {
+            let fm: FilterModuleData = lookup_filter_module_live(sl[0u64].world.components, ctx.meta_id)
+            let cnt: u32 = 0u32
+            for i in 0u64..FILTER_MODULE_SLOTS { if fm.slots[i].hash != 0u64 { cnt += 1u32 } }
+            let mode_s: str = if fm.blacklist { "Blacklist" } else { "Whitelist" }
+            tip_line("${mode_s}: ${cnt} item(s), ${fm.tags.len()} tag(s)", gray)
+        }
+        return
+    }
+
+    let .Some(bk) = bk_o else { return }
+    match bk {
+        .Facade => {
+            tip_line("This block can mimic other blocks and cover XNet cables", green)
+            let m: str = if ctx.meta_id != 0u32 { lookup_mimic_live(sl[0u64].world.components, ctx.meta_id) } else { "" }
+            if m.is_empty() {
+                tip_line("Right click a block to mimic, then a cable/connector to hide", gold)
+            } else {
+                let bid: str = parse_block_state_id(m)
+                let nm0: str = ItemCatalog.name_of(sl[0u64].world.catalog, prim.id_hash_full(bid))
+                let nm: str = if nm0.starts_with("Item #") { pretty_block_id(bid) } else { nm0 }
+                tip_line("Mimicking: ${nm}", aqua)
+            }
+        },
+        .Controller => {
+            if ctx.meta_id != 0u32 {
+                if lookup_patch_live(sl[0u64].world.components, ctx.meta_id) is .Some(p) {
+                    if component.ComponentPatch.get_payload(p, COMP_ENERGY) is .Some(er) {
+                        tip_line("Energy: ${decode_energy_payload(er)} / ${sl[0u64].world.config.controller_max_rf} FE", aqua)
+                    }
+                }
+            }
+            if shift { tip_line("The base block for automation in XNet", green) }
+            else { tip_line("<Press Shift>", gray) }
+        },
+        .Router => {
+            if shift { tip_line("Use colored Connectors for Controllers and Routing Connectors for routing.", green) }
+            else { tip_line("<Press Shift>", gray) }
+        },
+        .WirelessRouter => {
+            if ctx.meta_id != 0u32 {
+                if lookup_patch_live(sl[0u64].world.components, ctx.meta_id) is .Some(p) {
+                    let (pa, en) = patch_wireless_meta(p)
+                    if en > 0i64 { tip_line("Energy: ${en} / ${sl[0u64].world.config.wireless_router_max_rf} FE", aqua) }
+                    if pa { tip_line("Access: Public", green) }
+                }
+            }
+            if shift {
+                tip_line("Link to a Router with Routing Cable and Routing Connectors.", green)
+                tip_line("This needs an antenna on top to work!", gold)
+            } else { tip_line("<Press Shift>", gray) }
+        },
+        .AntennaBase => {
+            if shift { tip_line("Place on top of a Wireless Router", green) }
+            else { tip_line("<Press Shift>", gray) }
+        },
+        .Antenna => {
+            if shift {
+                let c: XNetConfig = XNetConfig.clone_cfg(sl[0u64].world.config)
+                tip_line("Place one or two antennas on top of an Antenna Base", green)
+                tip_line("One: range ${c.antenna_tier1_range} (${c.wireless1_rf_per_channel} FE/ch)", aqua)
+                tip_line("Two: range ${c.antenna_tier2_range} (${c.wireless2_rf_per_channel} FE/ch)", aqua)
+            } else { tip_line("<Press Shift>", gray) }
+        },
+        .AntennaDish => {
+            if shift {
+                tip_line("Place on an Antenna Base for infinite cross-dimension range", green)
+                tip_line("Power usage: ${sl[0u64].world.config.wireless_inf_rf_per_channel} FE/ch", aqua)
+            } else { tip_line("<Press Shift>", gray) }
+        },
+        .RedstoneProxy => {
+            if shift {
+                tip_line("Acts as a proxy block for redstone. XNet can connect to this", green)
+                tip_line("This version does no block update!", gold)
+            } else { tip_line("<Press Shift>", gray) }
+        },
+        .RedstoneProxyUpd => {
+            if shift {
+                tip_line("Acts as a proxy block for redstone. XNet can connect to this", green)
+                tip_line("This version does a block update!", gold)
+            } else { tip_line("<Press Shift>", gray) }
+        },
+        .MachineFrame => {
+            if shift { tip_line("Crafting component for XNet machines", green) }
+            else { tip_line("<Press Shift>", gray) }
+        },
+        .Cable { kind, color } => {
+            if color == .Routing {
+                if CableKind.is_connector(kind) {
+                    tip_line("Place against a Router or Wireless Router. Join with Routing Network Cable.", gray)
+                } else {
+                    tip_line("Links Routers and Wireless Routers using Routing Connectors.", gray)
+                }
+            } else if CableKind.is_connector(kind) {
+                if ctx.meta_id != 0u32 {
+                    if lookup_patch_live(sl[0u64].world.components, ctx.meta_id) is .Some(p) {
+                        let cm: ConnectorItemMeta = patch_connector_meta(p)
+                        if !cm.name.is_empty() { tip_line("Name: ${cm.name}", aqua) }
+                        if cm.consumer_id != 0u32 { tip_line("Consumer ID: ${cm.consumer_id}", gray) }
+                    }
+                }
+                if shift {
+                    let adv: bool = kind == .AdvancedConnector
+                    tip_line("Place next to a block or machine to connect it to the network", green)
+                    if adv { tip_line("Allows access to different sides and faster transfer", gold) }
+                    tip_line("Max RF: ${XNetConfig.max_rf_buf(sl[0u64].world.config, adv)}", aqua)
+                } else {
+                    tip_line("<Press Shift>", gray)
+                }
+            }
+        },
+    }
+}

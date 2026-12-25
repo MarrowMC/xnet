@@ -1,0 +1,1237 @@
+namespace xnet
+
+// Item, Fluid, Energy, and Logic channel tick schedulers with strict conservation,
+// loop-safe wired/wireless routing, self-owned machine fast paths (zero re-entry),
+// and `@budget(max_heap_allocs: 0)` steady-state hot-path helpers.
+
+priv const MAX_SCAN_ITEM_SLOTS: u64 = 64u64
+priv const MAX_SCAN_FLUID_SLOTS: u64 = 16u64
+priv const DELAY_PERIOD: i32 = 1200i32
+
+/// Advances a channel's `delay` counter (`1..=1200`) and returns `d = delay / divisor` when due, else `-1`.
+@budget(max_heap_allocs: 0)
+pub fn schedule_step(mut delay: i32, divisor: i32) -> i32 {
+    delay -= 1i32
+    if delay <= 0i32 {
+        delay = DELAY_PERIOD
+    }
+    if divisor <= 0i32 || (delay % divisor) != 0i32 {
+        -1i32
+    } else {
+        delay / divisor
+    }
+}
+
+/// Returns `true` when all non-`OFF` logic color bits in `required_mask` are set in `active_colors`.
+@budget(max_heap_allocs: 0)
+pub fn match_color_mask(active_colors: u16, required_mask: u16) -> bool {
+    (active_colors & required_mask) == required_mask
+}
+
+/// Evaluates `RSMode` (updating `base.prev_pulse` on `Pulse`) and the 4-slot logic color AND-mask.
+@budget(max_heap_allocs: 0)
+pub fn check_rs_and_color(
+    mut base: BaseConnSettings,
+    power_in: u8,
+    pulse_counter: u32,
+    active_colors: u16,
+) -> bool {
+    let rs_ok: bool = match base.rs_mode {
+        .Ignored => true,
+        .Off => power_in == 0u8,
+        .On => power_in != 0u8,
+        .Pulse => {
+            let prev: u32 = base.prev_pulse
+            base.prev_pulse = pulse_counter
+            prev != pulse_counter
+        },
+    }
+    rs_ok && match_color_mask(active_colors, BaseConnSettings.colors_mask(base))
+}
+
+/// Evaluates all 12 upstream `LogicFilter` gates (plus `impulse` mode) in-place with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn apply_logic_filter(mut out: RsOutput, in1: bool, in2: bool) -> bool {
+    match out.filter {
+        .Latch => {
+            if out.last_input_true != in1 {
+                if in1 { out.flip_flop = !out.flip_flop }
+                out.last_input_true = in1
+            }
+            out.flip_flop
+        },
+        .Counter => {
+            if out.last_input_true != in1 {
+                if in1 && out.counting_current < 1_000_000_000i32 {
+                    out.counting_current += 1i32
+                }
+                out.last_input_true = in1
+            }
+            if out.counting_current >= out.counting_holder {
+                out.counting_current = 0i32
+                true
+            } else {
+                false
+            }
+        },
+        .Timer => {
+            if out.ticks_current >= out.ticks_holder {
+                out.ticks_current = 0i32
+                true
+            } else {
+                out.ticks_current += 1i32
+                false
+            }
+        },
+        .Static => true,
+        _ => {
+            let active: bool = match out.filter {
+                .Direct => in1,
+                .Inverted => !in1,
+                .Or => in1 || in2,
+                .And => in1 && in2,
+                .Nor => !(in1 || in2),
+                .Nand => !(in1 && in2),
+                .Xor => in1 != in2,
+                .Xnor => in1 == in2,
+                _ => false,
+            }
+            if !out.impulse {
+                return active
+            }
+            if out.last_input_true {
+                out.last_input_true = active
+                if out.impulse_remaining > 0i32 {
+                    out.impulse_remaining -= 1i32
+                    true
+                } else {
+                    false
+                }
+            } else {
+                out.last_input_true = active
+                if active {
+                    let dur: i32 = if out.impulse_duration < 1i32 { 1i32 } else { out.impulse_duration }
+                    out.impulse_remaining = dur - 1i32
+                    true
+                } else if out.impulse_remaining > 0i32 {
+                    out.impulse_remaining -= 1i32
+                    true
+                } else {
+                    false
+                }
+            }
+        },
+    }
+}
+
+/// Checks and consumes `cost` RF/FE from `w.controllers[ci]`.
+@budget(max_heap_allocs: 0)
+pub fn check_and_consume_rf(mut w: XNetWorld, ci: u64, cost: i64) -> bool {
+    if cost <= 0i64 { return true }
+    if ci >= w.controllers.len() { return false }
+    if w.controllers[ci].energy < cost {
+        w.controllers[ci].out_of_rf = true
+        return false
+    }
+    w.controllers[ci].energy -= cost
+    w.dirty = true
+    true
+}
+
+/// Zero-allocation in-place descending-priority insertion sort on `eps` (stable, deterministic).
+@budget(max_heap_allocs: 0)
+pub fn sort_eps_by_priority_desc(mut eps: Vec<ResolvedEp>) {
+    let n: u64 = eps.len()
+    for i in 1u64..n {
+        let key: ResolvedEp = eps[i]
+        let j: u64 = i
+        while j > 0u64 && eps[j - 1u64].priority < key.priority {
+            eps[j] = eps[j - 1u64]
+            j -= 1u64
+        }
+        eps[j] = key
+    }
+}
+
+/// Fast zero-allocation exact-item/NBT filter check (when `tags_mode == false` and `meta_mode == false`).
+@budget(max_heap_allocs: 0)
+pub fn match_item_slots_exact(s: ItemConnSettings, key: ItemKey) -> bool {
+    if !ItemKey.is_valid(key) { return false }
+    let any: bool = false
+    let hit: bool = false
+    for i in 0u64..ITEM_FILTER_SIZE {
+        let fk: ItemKey = s.filters[i]
+        if fk.hash == 0u64 { continue }
+        any = true
+        if fk.hash == key.hash && (!s.nbt_mode || fk.meta_id == key.meta_id) {
+            hit = true
+            break
+        }
+    }
+    if !any { return true }
+    hit != s.blacklist
+}
+
+/// Evaluates a standalone `FilterModuleData` against `key` (matching upstream `FilterModuleCache`).
+pub fn match_filter_module(cat: ItemCatalog, fm: FilterModuleData, key: ItemKey) -> bool needs { XnRead } {
+    if !ItemKey.is_valid(key) { return false }
+    let hit: bool = false
+    for i in 0u64..fm.tags.len() {
+        let th: u64 = prim.id_hash_full(fm.tags[i])
+        if th != 0u64 && XnRead.item_has_tag(key.hash, th) {
+            hit = true
+            break
+        }
+    }
+    if !hit {
+        for i in 0u64..FILTER_MODULE_SLOTS {
+            let fk: ItemKey = fm.slots[i]
+            if fk.hash == 0u64 { continue }
+            if fm.damage && XnRead.item_damage(fk) != XnRead.item_damage(key) { continue }
+            if fm.components && fk.meta_id != key.meta_id { continue }
+            if fm.mod_mode {
+                if ItemCatalog.same_namespace(cat, fk.hash, key.hash) { hit = true
+break }
+            } else if fk.hash == key.hash {
+                hit = true
+                break
+            }
+        }
+    }
+    hit != fm.blacklist
+}
+
+/// Evaluates an `ItemConnSettings` filter (including `filter_index` `1..=4` on `filter_ctrl_idx`,
+/// matching upstream `26.3-10.0.3` remote-controller filter semantics).
+pub fn match_item_filter(w: XNetWorld, filter_ctrl_idx: u64, s: ItemConnSettings, key: ItemKey) -> bool needs { XnRead } {
+    if !ItemKey.is_valid(key) { return false }
+    let has_idx: bool = s.filter_index >= 1i8 && s.filter_index <= 4i8
+    let has_list: bool = ItemConnSettings.has_any_filter(s)
+    if !has_idx && !has_list { return true }
+
+    if has_idx && filter_ctrl_idx < w.controllers.len() {
+        let si: u64 = (s.filter_index - 1i8).to_u64()
+        let fst: ItemStack = w.controllers[filter_ctrl_idx].filter_slots[si]
+        if !ItemStack.is_empty(fst) && fst.key.hash == xn_hash(ITM_FILTER_MODULE) {
+            let fm: FilterModuleData = lookup_filter_module_local(w.components, fst.key.meta_id)
+            if match_filter_module(w.catalog, fm, key) {
+                return true
+            }
+        }
+        if !has_list { return false }
+    }
+
+    if !s.tags_mode && !s.meta_mode {
+        return match_item_slots_exact(s, key)
+    }
+
+    let hit: bool = false
+    if s.tags_mode {
+        let key_has_any_tag: bool = false
+        for i in 0u64..ITEM_FILTER_SIZE {
+            let fk: ItemKey = s.filters[i]
+            if fk.hash == 0u64 { continue }
+            let (shared, has_any) = XnRead.items_share_tag(key.hash, fk.hash)
+            if has_any { key_has_any_tag = true }
+            if shared { hit = true
+break }
+        }
+        if !hit && !key_has_any_tag {
+            for i in 0u64..ITEM_FILTER_SIZE {
+                let fk: ItemKey = s.filters[i]
+                if fk.hash == 0u64 { continue }
+                if s.meta_mode && XnRead.item_damage(fk) != XnRead.item_damage(key) { continue }
+                if s.nbt_mode && fk.meta_id != key.meta_id { continue }
+                if fk.hash == key.hash { hit = true
+break }
+            }
+        }
+    } else {
+        for i in 0u64..ITEM_FILTER_SIZE {
+            let fk: ItemKey = s.filters[i]
+            if fk.hash == 0u64 { continue }
+            if s.meta_mode && XnRead.item_damage(fk) != XnRead.item_damage(key) { continue }
+            if s.nbt_mode && fk.meta_id != key.meta_id { continue }
+            if fk.hash == key.hash { hit = true
+break }
+        }
+    }
+    hit != s.blacklist
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint collection (local + wired router + wireless router, loop-safe)
+// ---------------------------------------------------------------------------
+
+priv fn scratch_has_u32(v: Vec<u32>, val: u32) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == val { return true }
+    }
+    false
+}
+
+priv fn scratch_has_consumer(v: Vec<ResolvedEp>, cable_idx: u32, conn_side: u8) -> bool {
+    for i in 0u64..v.len() {
+        if v[i].cable_idx == cable_idx && v[i].conn_side == conn_side { return true }
+    }
+    false
+}
+
+priv fn append_channel_eps(mut w: XNetWorld, ci: u64, ch: u64, want_type: ChannelType, routed: bool) {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return }
+    let packed: u32 = (ci.to_u32() << 3u32) | ch.to_u32()
+    if scratch_has_u32(w.scratch.visited_ch, packed) { return }
+    w.scratch.visited_ch.push(packed)
+
+    if w.controllers[ci].error { return }
+    let blob_id: u32 = w.controllers[ci].blob_id
+    if blob_id == 0u32 { return }
+    if w.controllers[ci].channels[ch].ch_type != want_type { return }
+    if routed && !w.controllers[ci].channels[ch].enabled { return }
+
+    let n: u64 = w.controllers[ci].channels[ch].connectors.len()
+    for ei in 0u64..n {
+        let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+        let .Some(ki_u) = w.cable_by_consumer.lookup(e.consumer_id) else { continue }
+        let ki: u64 = ki_u.to_u64()
+        if ki >= w.cables.len() { continue }
+        if w.cables[ki].blob_id != blob_id { continue }
+        if !CableKind.is_connector(w.cables[ki].kind) { continue }
+        if !CableNode.is_side_enabled(w.cables[ki], e.side) { continue }
+        let adv: bool = w.cables[ki].kind == .AdvancedConnector
+        let cpos: Pos3 = w.cables[ki].pos
+        let tpos: Pos3 = Pos3.step(cpos, e.side)
+        let is_ext: bool = false
+        let pri: i32 = 0i32
+        let rate: i64 = 0i64
+        let allow_fov: bool = adv
+        match e.kind {
+            .Item { s } => {
+                is_ext = s.mode == .Ext
+                pri = s.priority
+            },
+            .Fluid { s } => {
+                is_ext = s.mode == .Ext
+                pri = s.priority
+                allow_fov = adv && !is_ext
+                let max_r: i64 = XNetConfig.max_fluid_rate(w.config, adv)
+                rate = if s.rate == OPT_NONE_I32 { max_r } else { clamp_i64(s.rate.to_i64(), 0i64, max_r) }
+            },
+            .Energy { s } => {
+                is_ext = s.mode == .Ext
+                pri = s.priority
+                allow_fov = adv && !is_ext
+                let max_r: i64 = XNetConfig.max_rf_rate(w.config, adv)
+                rate = if s.rate == OPT_NONE_I32 { max_r } else { clamp_i64(s.rate.to_i64(), 0i64, max_r) }
+            },
+            .Logic { s } => {
+                is_ext = s.mode == .Sensor
+                allow_fov = adv && is_ext
+            },
+        }
+        if routed && is_ext { continue }
+        let ep: ResolvedEp = ResolvedEp {
+            ctrl_idx: ci.to_u32(),
+            ch_idx: ch.to_u8(),
+            entry_idx: ei.to_u32(),
+            cable_idx: ki_u,
+            conn_pos: cpos,
+            target_pos: tpos,
+            conn_side: e.side,
+            access_face: BaseConnSettings.access_face(e.base, e.side, allow_fov),
+            advanced: adv,
+            priority: pri,
+            rate: rate,
+            routed: routed,
+        }
+        if is_ext {
+            w.scratch.extractors.push(ep)
+        } else if !scratch_has_consumer(w.scratch.consumers, ki_u, e.side) {
+            w.scratch.consumers.push(ep)
+        }
+    }
+}
+
+priv fn append_router_matching_eps(mut w: XNetWorld, ri: u64, pub_name: str, want_type: ChannelType) {
+    if ri >= w.routers.len() || w.routers[ri].error { return }
+    if scratch_has_u32(w.scratch.visited_routers, ri.to_u32()) { return }
+    w.scratch.visited_routers.push(ri.to_u32())
+    let rpos: Pos3 = w.routers[ri].pos
+    for f in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(rpos, f)
+        let .Some(ki_u) = w.cable_by_pos.lookup(nb) else { continue }
+        let ki: u64 = ki_u.to_u64()
+        if !CableKind.is_connector(w.cables[ki].kind) || w.cables[ki].color == .Routing { continue }
+        if !CableNode.is_side_enabled(w.cables[ki], face_opposite(f)) { continue }
+        let .Some(ci) = controller_for_blob(w, w.cables[ki].blob_id) else { continue }
+        let cpos: Pos3 = w.controllers[ci].pos
+        for ch in 0u64..MAX_CHANNELS {
+            if w.controllers[ci].channels[ch].ch_type != want_type { continue }
+            if !w.controllers[ci].channels[ch].enabled { continue }
+            if w.controllers[ci].channels[ch].name.is_empty() { continue }
+            let pn_match: bool = false
+            for mi in 0u64..w.routers[ri].mappings.len() {
+                if w.routers[ri].mappings[mi].controller_pos == cpos
+                    && w.routers[ri].mappings[mi].channel == ch.to_u8()
+                    && w.routers[ri].mappings[mi].published_name == pub_name
+                {
+                    pn_match = true
+                    break
+                }
+            }
+            if pn_match {
+                append_channel_eps(mut w, ci, ch, want_type, true)
+            }
+        }
+    }
+}
+
+/// Populates `w.scratch.extractors` and `w.scratch.consumers` for `(ci, ch)` including
+/// local, wired-routed, and wireless-routed (incl. cross-dimension dish) destination endpoints.
+pub fn collect_channel_endpoints(mut w: XNetWorld, ci: u64, ch: u64, want_type: ChannelType) {
+    w.scratch.extractors.clear()
+    w.scratch.consumers.clear()
+    w.scratch.visited_ch.clear()
+    w.scratch.visited_routers.clear()
+
+    append_channel_eps(mut w, ci, ch, want_type, false)
+
+    // Only named channels can be routed through a Router.
+    if !w.controllers[ci].channels[ch].name.is_empty() {
+        let blob_id: u32 = w.controllers[ci].blob_id
+        let cpos: Pos3 = w.controllers[ci].pos
+        let (rs, re) = BlobGraphCsr.router_span(w.graph, blob_id)
+        for k in rs..re {
+            let ri: u64 = w.graph.router_indices[k].to_u64()
+            if ri >= w.routers.len() || w.routers[ri].error { continue }
+            let pub_name: str = RouterNode.published_name(w.routers[ri], cpos, ch.to_u8())
+            if pub_name.is_empty() { continue }
+            let rbid: u32 = w.routers[ri].routing_blob_id
+            let owner: Uuid128 = w.routers[ri].owner
+            if rbid == 0u32 {
+                // Single-router local bridge (up to 6 networks on one Router).
+                append_router_matching_eps(mut w, ri, pub_name, want_type)
+            } else {
+                // All wired routers on the routing blob (including `ri` itself for its other faces).
+                let (rrs, rre) = BlobGraphCsr.router_span(w.graph, rbid)
+                for rk in rrs..rre {
+                    let ori: u64 = w.graph.router_indices[rk].to_u64()
+                    append_router_matching_eps(mut w, ori, pub_name, want_type)
+                }
+                // All reachable wireless routers (public + matching owner).
+                let (ws, we) = BlobGraphCsr.wireless_span(w.graph, rbid)
+                for wk in ws..we {
+                    let lwi: u64 = w.graph.wireless_indices[wk].to_u64()
+                    if w.wireless_routers[lwi].error { continue }
+                    let lpos: Pos3 = w.wireless_routers[lwi].pos
+                    let wlen: u64 = w.wireless.len()
+                    for ei in 0u64..wlen {
+                        if w.wireless[ei].ch_type != want_type { continue }
+                        if w.wireless[ei].name != pub_name { continue }
+                        let eo: Uuid128 = w.wireless[ei].owner
+                        if !Uuid128.is_zero(eo) && eo != owner { continue }
+                        let rpos: Pos3 = w.wireless[ei].router_pos
+                        if rpos == lpos { continue }
+                        if rpos.dim == lpos.dim && w.wireless[ei].routing_blob_id == rbid { continue }
+                        let .Some(rwi_u) = w.wr_by_pos.lookup(rpos) else { continue }
+                        let rwi: u64 = rwi_u.to_u64()
+                        if WirelessRouterNode.broadcast_owner(w.wireless_routers[rwi]) != eo { continue }
+                        if !wireless_in_range(w.wireless_routers[lwi], w.wireless_routers[rwi]) { continue }
+                        let rem_rbid: u32 = w.wireless_routers[rwi].routing_blob_id
+                        if rem_rbid == 0u32 || rem_rbid != w.wireless[ei].routing_blob_id { continue }
+                        let (drs, dre) = BlobGraphCsr.router_span(w.graph, rem_rbid)
+                        for dk in drs..dre {
+                            let dri: u64 = w.graph.router_indices[dk].to_u64()
+                            append_router_matching_eps(mut w, dri, pub_name, want_type)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if want_type == .Item || want_type == .Fluid || want_type == .Energy {
+        sort_eps_by_priority_desc(mut w.scratch.consumers)
+    }
+    if want_type == .Energy {
+        sort_eps_by_priority_desc(mut w.scratch.extractors)
+    }
+}
+
+priv fn ep_check_rs(mut w: XNetWorld, ep: ResolvedEp, active_colors: u16) -> bool {
+    let ci: u64 = ep.ctrl_idx.to_u64()
+    let ch: u64 = ep.ch_idx.to_u64()
+    let ei: u64 = ep.entry_idx.to_u64()
+    let ki: u64 = ep.cable_idx.to_u64()
+    let base: BaseConnSettings = w.controllers[ci].channels[ch].connectors[ei].base
+    let pin: u8 = w.cables[ki].power_in
+    let pc: u32 = w.cables[ki].pulse_counter
+    let ok: bool = check_rs_and_color(mut base, pin, pc, active_colors)
+    if base.prev_pulse != w.controllers[ci].channels[ch].connectors[ei].base.prev_pulse {
+        w.controllers[ci].channels[ch].connectors[ei].base.prev_pulse = base.prev_pulse
+        w.dirty = true
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Self-aware item & energy helpers (avoid PortBus re-entry into own StateLease)
+// ---------------------------------------------------------------------------
+
+priv fn any_read_item_slots(w: XNetWorld, pos: Pos3, face: u8, mut out: [ExtItemSlot]) -> u32 needs { XnRead } {
+    if w.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+        let ci: u64 = ci_u.to_u64()
+        let n: u64 = if out.len() < CTRL_FILTER_SLOTS { out.len() } else { CTRL_FILTER_SLOTS }
+        for i in 0u64..n {
+            out[i] = ExtItemSlot { raw_slot: i.to_u16(), stack: w.controllers[ci].filter_slots[i] }
+        }
+        return n.to_u32()
+    }
+    if w.router_by_pos.contains(pos) || w.wr_by_pos.contains(pos) || w.cable_by_pos.contains(pos) {
+        return 0u32
+    }
+    XnRead.read_item_slots(pos, face, mut out)
+}
+
+priv fn any_has_item_handler(w: XNetWorld, pos: Pos3, face: u8) -> bool needs { XnRead } {
+    if w.ctrl_by_pos.contains(pos) { return true }
+    if w.router_by_pos.contains(pos) || w.wr_by_pos.contains(pos) || w.cable_by_pos.contains(pos) { return false }
+    XnRead.has_item_handler(pos, face)
+}
+
+priv fn any_item_insert(mut w: XNetWorld, pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64 needs { XnWrite } {
+    if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+    if w.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+        if key.hash != xn_hash(ITM_FILTER_MODULE) { return 0i64 }
+        let ci: u64 = ci_u.to_u64()
+        let put: i64 = 0i64
+        for i in 0u64..CTRL_FILTER_SLOTS {
+            if put >= amount { break }
+            if ItemStack.is_empty(w.controllers[ci].filter_slots[i]) {
+                if !simulate {
+                    w.controllers[ci].filter_slots[i] = ItemStack.new(key.hash, key.meta_id, 1i64)
+                    w.dirty = true
+                    w.rev += 1u64
+                }
+                put += 1i64
+            }
+        }
+        return put
+    }
+    if w.router_by_pos.contains(pos) || w.wr_by_pos.contains(pos) || w.cable_by_pos.contains(pos) { return 0i64 }
+    XnWrite.item_insert(pos, face, key, amount, simulate)
+}
+
+priv fn any_item_extract(mut w: XNetWorld, pos: Pos3, face: u8, raw_slot: u16, key: ItemKey, max_amount: i64, simulate: bool) -> i64 needs { XnWrite } {
+    if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+    if w.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+        let ci: u64 = ci_u.to_u64()
+        let got: i64 = 0i64
+        for i in 0u64..CTRL_FILTER_SLOTS {
+            if got >= max_amount { break }
+            if raw_slot != marrow.STORAGE_SLOT_ANY && raw_slot.to_u64() != i { continue }
+            let st: ItemStack = w.controllers[ci].filter_slots[i]
+            if !ItemStack.is_empty(st) && st.key == key {
+                if !simulate {
+                    w.controllers[ci].filter_slots[i] = ItemStack.empty()
+                    w.dirty = true
+                    w.rev += 1u64
+                }
+                got += 1i64
+            }
+        }
+        return got
+    }
+    if w.router_by_pos.contains(pos) || w.wr_by_pos.contains(pos) || w.cable_by_pos.contains(pos) { return 0i64 }
+    XnWrite.item_extract(pos, face, raw_slot, key, max_amount, simulate)
+}
+
+priv fn any_energy_info(w: XNetWorld, pos: Pos3, face: u8) -> (bool, i64, i64, bool, bool, u64) needs { XnRead } {
+    if w.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+        let ci: u64 = ci_u.to_u64()
+        return (true, w.controllers[ci].energy, w.config.controller_max_rf, false, true, energy_res_hash())
+    }
+    if w.wr_by_pos.lookup(pos) is .Some(wi_u) {
+        let wi: u64 = wi_u.to_u64()
+        return (true, w.wireless_routers[wi].energy, w.config.wireless_router_max_rf, false, true, energy_res_hash())
+    }
+    if w.router_by_pos.contains(pos) || w.cable_by_pos.contains(pos) {
+        return (false, 0i64, 0i64, false, false, 0u64)
+    }
+    XnRead.energy_info(pos, face)
+}
+
+priv fn any_energy_insert(mut w: XNetWorld, pos: Pos3, face: u8, res_hash: u64, amount: i64, simulate: bool) -> i64 needs { XnWrite } {
+    if amount <= 0i64 { return 0i64 }
+    if w.ctrl_by_pos.lookup(pos) is .Some(ci_u) {
+        return controller_receive_energy(mut w, ci_u.to_u64(), amount, simulate)
+    }
+    if w.wr_by_pos.lookup(pos) is .Some(wi_u) {
+        return wireless_receive_energy(mut w, wi_u.to_u64(), amount, simulate)
+    }
+    if w.router_by_pos.contains(pos) || w.cable_by_pos.contains(pos) { return 0i64 }
+    XnWrite.energy_insert(pos, face, res_hash, amount, simulate)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Item Channel
+// ---------------------------------------------------------------------------
+
+priv fn count_matching_items(w: XNetWorld, pos: Pos3, face: u8, filter_ctrl: u64, s: ItemConnSettings) -> i64 needs { XnRead } {
+    let slots: [ExtItemSlot; 64] = [ExtItemSlot { raw_slot: 0u16, stack: ItemStack.empty() }; 64]
+    let n: u64 = any_read_item_slots(w, pos, face, mut slots).to_u64()
+    let lim: u64 = if n > MAX_SCAN_ITEM_SLOTS { MAX_SCAN_ITEM_SLOTS } else { n }
+    let total: i64 = 0i64
+    for i in 0u64..lim {
+        let st: ItemStack = slots[i].stack
+        if !ItemStack.is_empty(st) && match_item_filter(w, filter_ctrl, s, st.key) {
+            total += st.count
+        }
+    }
+    total
+}
+
+priv fn move_items_atomic(
+    mut w: XNetWorld,
+    src: Pos3, src_face: u8, src_slot: u16,
+    dst: Pos3, dst_face: u8,
+    key: ItemKey,
+    want: i64,
+) -> i64 needs { XnWrite } {
+    if want <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+    if src == dst && src_face == dst_face { return 0i64 }
+    let can_ext: i64 = any_item_extract(mut w, src, src_face, src_slot, key, want, true)
+    if can_ext <= 0i64 { return 0i64 }
+    let can_ins: i64 = any_item_insert(mut w, dst, dst_face, key, can_ext, true)
+    let n: i64 = std.num.min(can_ext, can_ins)
+    if n <= 0i64 { return 0i64 }
+    let got: i64 = any_item_extract(mut w, src, src_face, src_slot, key, n, false)
+    if got <= 0i64 { return 0i64 }
+    let put: i64 = any_item_insert(mut w, dst, dst_face, key, got, false)
+    if put < got {
+        let rem: i64 = got - put
+        let back: i64 = any_item_insert(mut w, src, src_face, key, rem, false)
+        if back < rem {
+            XnWrite.drop_overflow(src, ItemStack.new(key.hash, key.meta_id, rem - back))
+        }
+    }
+    put
+}
+
+priv fn tick_item_channel(mut w: XNetWorld, ci: u64, ch: u64) needs { XnRead, XnWrite } {
+    let delay: i32 = w.controllers[ci].channels[ch].delay
+    let d: i32 = schedule_step(mut delay, 5i32)
+    w.controllers[ci].channels[ch].delay = delay
+    if d < 0i32 { return }
+
+    collect_channel_endpoints(mut w, ci, ch, .Item)
+    let ext_len: u64 = w.scratch.extractors.len()
+    let con_len: u64 = w.scratch.consumers.len()
+    if ext_len == 0u64 || con_len == 0u64 { return }
+
+    let active_colors: u16 = w.controllers[ci].colors
+    let round_robin: bool = w.controllers[ci].channels[ch].mode == .RoundRobin
+    let op_cost: i64 = w.config.controller_operation_rft
+    let slots: [ExtItemSlot; 64] = [ExtItemSlot { raw_slot: 0u16, stack: ItemStack.empty() }; 64]
+
+    for ei in 0u64..ext_len {
+        let ext: ResolvedEp = w.scratch.extractors[ei]
+        let .Item { s: es } = w.controllers[ext.ctrl_idx.to_u64()].channels[ext.ch_idx.to_u64()].connectors[ext.entry_idx.to_u64()].kind else { continue }
+        let spd: i32 = if es.speed == 0u8 { 2i32 } else { es.speed.to_i32() }
+        if (d % spd) != 0i32 { continue }
+        if !XnRead.is_loaded(ext.conn_pos) || !XnRead.is_loaded(ext.target_pos) { continue }
+        if !ep_check_rs(mut w, ext, active_colors) { continue }
+        if !any_has_item_handler(w, ext.target_pos, ext.access_face) { continue }
+
+        let sn_u: u64 = any_read_item_slots(w, ext.target_pos, ext.access_face, mut slots).to_u64()
+        let sn: u64 = if sn_u > MAX_SCAN_ITEM_SLOTS { MAX_SCAN_ITEM_SLOTS } else { sn_u }
+        if sn == 0u64 { continue }
+
+        let src_total: i64 = 0i64
+        if es.count != OPT_NONE_I32 {
+            for si in 0u64..sn {
+                let st: ItemStack = slots[si].stack
+                if !ItemStack.is_empty(st) && match_item_filter(w, ci, es, st.key) {
+                    src_total += st.count
+                }
+            }
+            if src_total <= es.count.to_i64() { continue }
+        }
+
+        let start_idx: u64 = match es.extract_mode {
+            .First => 0u64,
+            .Order => es.extract_cursor.to_u64() % sn,
+            .Rnd => {
+                w.scratch.rnd_slots.clear()
+                for si in 0u64..sn {
+                    if !ItemStack.is_empty(slots[si].stack) {
+                        w.scratch.rnd_slots.push(si.to_u16())
+                    }
+                }
+                if w.scratch.rnd_slots.is_empty() {
+                    0u64
+                } else {
+                    let r: u64 = rng_next(mut w.rng_state)
+                    w.scratch.rnd_slots[r % w.scratch.rnd_slots.len()].to_u64()
+                }
+            },
+        }
+
+        let last_used: u64 = start_idx
+        for off in 0u64..sn {
+            let si: u64 = (start_idx + off) % sn
+            let st: ItemStack = slots[si].stack
+            if ItemStack.is_empty(st) || !ItemKey.is_valid(st.key) { continue }
+            if !match_item_filter(w, ci, es, st.key) { continue }
+
+            let ms: i64 = ItemCatalog.max_stack(w.catalog, st.key.hash)
+            let batch: i64 = match es.stack_mode {
+                .Single => 1i64,
+                .Stack => std.num.min(ms, 64i64),
+                .Count => if es.extract_amount == OPT_NONE_I32 { 1i64 } else { clamp_i64(es.extract_amount.to_i64(), 1i64, 64i64) },
+            }
+            let want: i64 = std.num.min(batch, st.count)
+            if es.count != OPT_NONE_I32 {
+                let can_keep: i64 = src_total - es.count.to_i64()
+                if can_keep <= 0i64 { break }
+                want = std.num.min(want, can_keep)
+            }
+            let raw_slot: u16 = slots[si].raw_slot
+            let sim_ext: i64 = any_item_extract(mut w, ext.target_pos, ext.access_face, raw_slot, st.key, want, true)
+            if sim_ext <= 0i64 { continue }
+            if op_cost > 0i64 && w.controllers[ci].energy < op_cost {
+                w.controllers[ci].out_of_rf = true
+                break
+            }
+
+            let remaining: i64 = sim_ext
+            let start_rr: u64 = if round_robin { w.controllers[ci].channels[ch].rr_offset.to_u64() % con_len } else { 0u64 }
+            let moved_any: bool = false
+            for j in 0u64..con_len {
+                let idx: u64 = (start_rr + j) % con_len
+                let dst: ResolvedEp = w.scratch.consumers[idx]
+                if dst.target_pos == ext.target_pos && dst.access_face == ext.access_face { continue }
+                if !XnRead.is_loaded(dst.conn_pos) || !XnRead.is_loaded(dst.target_pos) { continue }
+                let .Item { s: ds } = w.controllers[dst.ctrl_idx.to_u64()].channels[dst.ch_idx.to_u64()].connectors[dst.entry_idx.to_u64()].kind else { continue }
+                if !any_has_item_handler(w, dst.target_pos, dst.access_face) { continue }
+                // Upstream 26.3-10.0.3: numbered filter slots belong to the destination's controller!
+                let fctrl: u64 = dst.ctrl_idx.to_u64()
+                if !match_item_filter(w, fctrl, ds, st.key) { continue }
+                if !ep_check_rs(mut w, dst, active_colors) { continue }
+
+                let to_ins: i64 = remaining
+                if ds.count != OPT_NONE_I32 {
+                    let cur_cnt: i64 = count_matching_items(w, dst.target_pos, dst.access_face, fctrl, ds)
+                    let room: i64 = ds.count.to_i64() - cur_cnt
+                    if room <= 0i64 { continue }
+                    to_ins = std.num.min(to_ins, room)
+                }
+                let moved: i64 = move_items_atomic(mut w, ext.target_pos, ext.access_face, raw_slot, dst.target_pos, dst.access_face, st.key, to_ins)
+                if moved > 0i64 {
+                    moved_any = true
+                    if round_robin {
+                        // Upstream 26.3-10.0.4 (#654/#655): advance only past a destination that actually accepted!
+                        w.controllers[ci].channels[ch].rr_offset = ((idx + 1u64) % con_len).to_u32()
+                    }
+                    remaining -= moved
+                    if remaining <= 0i64 { break }
+                }
+            }
+            if moved_any {
+                let _ = check_and_consume_rf(mut w, ci, op_cost)
+                last_used = si
+                break
+            }
+        }
+        if es.extract_mode == .Order {
+            let next_cur: u32 = ((last_used + 1u64) % sn).to_u32()
+            let eci: u64 = ext.ctrl_idx.to_u64()
+            let ech: u64 = ext.ch_idx.to_u64()
+            let eei: u64 = ext.entry_idx.to_u64()
+            if w.controllers[eci].channels[ech].connectors[eei].kind is .Item { s: cur_s } {
+                let ns: ItemConnSettings = cur_s
+                ns.extract_cursor = next_cur
+                w.controllers[eci].channels[ech].connectors[eei].kind = .Item { s: ns }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fluid Channel
+// ---------------------------------------------------------------------------
+
+priv fn count_matching_fluid(pos: Pos3, face: u8, want_fluid: u64) -> i64 needs { XnRead } {
+    let tanks: [FluidSlot; 16] = [FluidSlot { fluid_hash: 0u64, amount: 0i64, capacity: 0i64 }; 16]
+    let n: u64 = XnRead.read_fluid_slots(pos, face, mut tanks).to_u64()
+    let lim: u64 = if n > MAX_SCAN_FLUID_SLOTS { MAX_SCAN_FLUID_SLOTS } else { n }
+    let total: i64 = 0i64
+    for i in 0u64..lim {
+        if tanks[i].amount > 0i64 && tanks[i].fluid_hash != 0u64 {
+            if want_fluid == 0u64 || tanks[i].fluid_hash == want_fluid {
+                total += tanks[i].amount
+            }
+        }
+    }
+    total
+}
+
+priv fn move_fluid_atomic(src: Pos3, src_face: u8, dst: Pos3, dst_face: u8, fh: u64, want: i64) -> i64 needs { XnWrite } {
+    if want <= 0i64 || fh == 0u64 { return 0i64 }
+    if src == dst && src_face == dst_face { return 0i64 }
+    let can_ext: i64 = XnWrite.fluid_extract(src, src_face, fh, want, true)
+    if can_ext <= 0i64 { return 0i64 }
+    let can_ins: i64 = XnWrite.fluid_insert(dst, dst_face, fh, can_ext, true)
+    let n: i64 = std.num.min(can_ext, can_ins)
+    if n <= 0i64 { return 0i64 }
+    let got: i64 = XnWrite.fluid_extract(src, src_face, fh, n, false)
+    if got <= 0i64 { return 0i64 }
+    let put: i64 = XnWrite.fluid_insert(dst, dst_face, fh, got, false)
+    if put < got {
+        let _ = XnWrite.fluid_insert(src, src_face, fh, got - put, false)
+    }
+    put
+}
+
+priv fn tick_fluid_channel(mut w: XNetWorld, ci: u64, ch: u64) needs { XnRead, XnWrite } {
+    let delay: i32 = w.controllers[ci].channels[ch].delay
+    let d: i32 = schedule_step(mut delay, 10i32)
+    w.controllers[ci].channels[ch].delay = delay
+    if d < 0i32 { return }
+
+    collect_channel_endpoints(mut w, ci, ch, .Fluid)
+    let ext_len: u64 = w.scratch.extractors.len()
+    let con_len: u64 = w.scratch.consumers.len()
+    if ext_len == 0u64 || con_len == 0u64 { return }
+
+    let active_colors: u16 = w.controllers[ci].colors
+    let round_robin: bool = w.controllers[ci].channels[ch].mode == .RoundRobin
+    let op_cost: i64 = w.config.controller_operation_rft
+    let tanks: [FluidSlot; 16] = [FluidSlot { fluid_hash: 0u64, amount: 0i64, capacity: 0i64 }; 16]
+
+    for ei in 0u64..ext_len {
+        let ext: ResolvedEp = w.scratch.extractors[ei]
+        let .Fluid { s: es } = w.controllers[ext.ctrl_idx.to_u64()].channels[ext.ch_idx.to_u64()].connectors[ext.entry_idx.to_u64()].kind else { continue }
+        let spd: i32 = if es.speed == 0u8 { 2i32 } else { es.speed.to_i32() }
+        if (d % spd) != 0i32 { continue }
+        if !XnRead.is_loaded(ext.conn_pos) || !XnRead.is_loaded(ext.target_pos) { continue }
+        if !ep_check_rs(mut w, ext, active_colors) { continue }
+        if !XnRead.has_fluid_handler(ext.target_pos, ext.access_face) { continue }
+        if op_cost > 0i64 && w.controllers[ci].energy < op_cost {
+            w.controllers[ci].out_of_rf = true
+            break
+        }
+
+        let ext_filter: u64 = if es.filter.hash != 0u64 { ItemCatalog.fluid_for_item(w.catalog, es.filter.hash) } else { 0u64 }
+        if es.filter.hash != 0u64 && ext_filter == 0u64 { continue }
+
+        let to_ext: i64 = ext.rate
+        if to_ext <= 0i64 { continue }
+        if es.minmax != OPT_NONE_I32 {
+            let cur: i64 = count_matching_fluid(ext.target_pos, ext.access_face, ext_filter)
+            let can: i64 = cur - es.minmax.to_i64()
+            if can <= 0i64 { continue }
+            to_ext = std.num.min(to_ext, can)
+        }
+
+        let tn_u: u64 = XnRead.read_fluid_slots(ext.target_pos, ext.access_face, mut tanks).to_u64()
+        let tn: u64 = if tn_u > MAX_SCAN_FLUID_SLOTS { MAX_SCAN_FLUID_SLOTS } else { tn_u }
+        let chosen_fh: u64 = 0u64
+        let avail: i64 = 0i64
+        for ti in 0u64..tn {
+            let fh: u64 = tanks[ti].fluid_hash
+            if fh == 0u64 || tanks[ti].amount <= 0i64 { continue }
+            if ext_filter != 0u64 && fh != ext_filter { continue }
+            let se: i64 = XnWrite.fluid_extract(ext.target_pos, ext.access_face, fh, to_ext, true)
+            if se > 0i64 {
+                chosen_fh = fh
+                avail = se
+                break
+            }
+        }
+        if chosen_fh == 0u64 || avail <= 0i64 { continue }
+
+        let remaining: i64 = avail
+        let start_rr: u64 = if round_robin { w.controllers[ci].channels[ch].rr_offset.to_u64() % con_len } else { 0u64 }
+        let moved_any: bool = false
+        for j in 0u64..con_len {
+            let idx: u64 = (start_rr + j) % con_len
+            let dst: ResolvedEp = w.scratch.consumers[idx]
+            if dst.target_pos == ext.target_pos && dst.access_face == ext.access_face { continue }
+            if !XnRead.is_loaded(dst.conn_pos) || !XnRead.is_loaded(dst.target_pos) { continue }
+            if !XnRead.has_fluid_handler(dst.target_pos, dst.access_face) { continue }
+            let .Fluid { s: ds } = w.controllers[dst.ctrl_idx.to_u64()].channels[dst.ch_idx.to_u64()].connectors[dst.entry_idx.to_u64()].kind else { continue }
+            if ds.filter.hash != 0u64 {
+                let df: u64 = ItemCatalog.fluid_for_item(w.catalog, ds.filter.hash)
+                if df == 0u64 || df != chosen_fh { continue }
+            }
+            if !ep_check_rs(mut w, dst, active_colors) { continue }
+            let to_ins: i64 = std.num.min(dst.rate, remaining)
+            if ds.minmax != OPT_NONE_I32 {
+                let df: u64 = if ds.filter.hash != 0u64 { chosen_fh } else { 0u64 }
+                let cur: i64 = count_matching_fluid(dst.target_pos, dst.access_face, df)
+                let room: i64 = ds.minmax.to_i64() - cur
+                if room <= 0i64 { continue }
+                to_ins = std.num.min(to_ins, room)
+            }
+            let filled: i64 = move_fluid_atomic(ext.target_pos, ext.access_face, dst.target_pos, dst.access_face, chosen_fh, to_ins)
+            if filled > 0i64 {
+                moved_any = true
+                if round_robin {
+                    w.controllers[ci].channels[ch].rr_offset = ((idx + 1u64) % con_len).to_u32()
+                }
+                remaining -= filled
+                if remaining <= 0i64 { break }
+            }
+        }
+        if moved_any {
+            let _ = check_and_consume_rf(mut w, ci, op_cost)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Energy Channel (supports both pushed connector buffer AND active PortBus pull)
+// ---------------------------------------------------------------------------
+
+priv fn tick_energy_channel(mut w: XNetWorld, ci: u64, ch: u64) needs { XnRead, XnWrite } {
+    collect_channel_endpoints(mut w, ci, ch, .Energy)
+    let ext_len: u64 = w.scratch.extractors.len()
+    let con_len: u64 = w.scratch.consumers.len()
+    if ext_len == 0u64 { return }
+
+    let active_colors: u16 = w.controllers[ci].colors
+    let op_cost: i64 = w.config.controller_operation_rft
+    if op_cost > 0i64 && w.controllers[ci].energy < op_cost {
+        w.controllers[ci].out_of_rf = true
+        return
+    }
+
+    // Compute total consumer demand (simulated) so we never over-pull from external sources.
+    let max_consume: i64 = 0i64
+    for i in 0u64..con_len {
+        let dst: ResolvedEp = w.scratch.consumers[i]
+        if !XnRead.is_loaded(dst.conn_pos) || !XnRead.is_loaded(dst.target_pos) { continue }
+        let (present, stored, cap, _ce, can_ins, _rh) = any_energy_info(w, dst.target_pos, dst.access_face)
+        if !present || !can_ins { continue }
+        let .Energy { s: ds } = w.controllers[dst.ctrl_idx.to_u64()].channels[dst.ch_idx.to_u64()].connectors[dst.entry_idx.to_u64()].kind else { continue }
+        let room: i64 = if cap > stored { cap - stored } else { 0i64 }
+        if ds.minmax != OPT_NONE_I32 {
+            let mm: i64 = ds.minmax.to_i64()
+            if stored >= mm { continue }
+            room = std.num.min(room, mm - stored)
+        }
+        max_consume += std.num.min(dst.rate, room)
+    }
+
+    w.scratch.energy_src_cable.clear()
+    w.scratch.energy_src_amt.clear()
+    w.scratch.energy_seen_cable.clear()
+    w.scratch.energy_seen_rem.clear()
+
+    let total_avail: i64 = 0i64
+    for ei in 0u64..ext_len {
+        let ext: ResolvedEp = w.scratch.extractors[ei]
+        if !XnRead.is_loaded(ext.conn_pos) || !XnRead.is_loaded(ext.target_pos) { continue }
+        let (present, stored, _cap, can_ext, _ci, res_h) = any_energy_info(w, ext.target_pos, ext.access_face)
+        if !present { continue }
+        if !ep_check_rs(mut w, ext, active_colors) { continue }
+        let .Energy { s: es } = w.controllers[ext.ctrl_idx.to_u64()].channels[ext.ch_idx.to_u64()].connectors[ext.entry_idx.to_u64()].kind else { continue }
+        let pull_cap: i64 = stored
+        if es.minmax != OPT_NONE_I32 {
+            let mm: i64 = es.minmax.to_i64()
+            if stored < mm { continue }
+            pull_cap = stored - mm
+        }
+
+        let ki: u64 = ext.cable_idx.to_u64()
+        let rate: i64 = ext.rate
+        // Arm push allowance for generators that actively push into the connector (upstream behavior).
+        w.cables[ki].input_from_side[ext.conn_side.to_u64()] = rate
+
+        // Look up or initialize remaining buffer for this connector.
+        let seen_i: u64 = w.scratch.energy_seen_cable.len()
+        for si in 0u64..w.scratch.energy_seen_cable.len() {
+            if w.scratch.energy_seen_cable[si] == ext.cable_idx { seen_i = si
+break }
+        }
+        if seen_i == w.scratch.energy_seen_cable.len() {
+            w.scratch.energy_seen_cable.push(ext.cable_idx)
+            w.scratch.energy_seen_rem.push(w.cables[ki].energy)
+        }
+
+        // Also actively pull from extractable PortBus energy sources (only up to current consumer demand!).
+        if can_ext && max_consume > total_avail && pull_cap > 0i64 {
+            let buf_cap: i64 = XNetConfig.max_rf_buf(w.config, ext.advanced)
+            let buf_space: i64 = if buf_cap > w.cables[ki].energy { buf_cap - w.cables[ki].energy } else { 0i64 }
+            let cur_rem: i64 = w.scratch.energy_seen_rem[seen_i]
+            let need_for_rate: i64 = if rate > cur_rem { rate - cur_rem } else { 0i64 }
+            let need_for_net: i64 = max_consume - total_avail - cur_rem
+            let want_pull: i64 = if need_for_net > 0i64 {
+                std.num.min(std.num.min(need_for_rate, need_for_net), std.num.min(buf_space, pull_cap))
+            } else { 0i64 }
+            if want_pull > 0i64 {
+                let rh: u64 = if res_h != 0u64 { res_h } else { energy_res_hash() }
+                let pulled: i64 = XnWrite.energy_extract(ext.target_pos, ext.access_face, rh, want_pull, false)
+                if pulled > 0i64 {
+                    w.cables[ki].energy += pulled
+                    w.scratch.energy_seen_rem[seen_i] += pulled
+                    w.dirty = true
+                }
+            }
+        }
+
+        let rem_buf: i64 = w.scratch.energy_seen_rem[seen_i]
+        let to_send: i64 = std.num.min(rate, rem_buf)
+        if to_send > 0i64 && max_consume > 0i64 {
+            w.scratch.energy_seen_rem[seen_i] = rem_buf - to_send
+            total_avail += to_send
+            w.scratch.energy_src_cable.push(ext.cable_idx)
+            w.scratch.energy_src_amt.push(to_send)
+            if total_avail >= max_consume { break }
+        }
+    }
+
+    if total_avail <= 0i64 || con_len == 0u64 { return }
+
+    let left: i64 = total_avail
+    let consumed: i64 = 0i64
+    for i in 0u64..con_len {
+        if left <= 0i64 { break }
+        let dst: ResolvedEp = w.scratch.consumers[i]
+        if !XnRead.is_loaded(dst.conn_pos) || !XnRead.is_loaded(dst.target_pos) { continue }
+        let (present, stored, _cap, _ce, can_ins, res_h) = any_energy_info(w, dst.target_pos, dst.access_face)
+        if !present || !can_ins { continue }
+        if !ep_check_rs(mut w, dst, active_colors) { continue }
+        let .Energy { s: ds } = w.controllers[dst.ctrl_idx.to_u64()].channels[dst.ch_idx.to_u64()].connectors[dst.entry_idx.to_u64()].kind else { continue }
+        let to_xfer: i64 = std.num.min(dst.rate, left)
+        if ds.minmax != OPT_NONE_I32 {
+            let mm: i64 = ds.minmax.to_i64()
+            if stored >= mm { continue }
+            to_xfer = std.num.min(to_xfer, mm - stored)
+        }
+        if to_xfer <= 0i64 { continue }
+        let rh: u64 = if res_h != 0u64 { res_h } else { energy_res_hash() }
+        let put: i64 = any_energy_insert(mut w, dst.target_pos, dst.access_face, rh, to_xfer, false)
+        if put > 0i64 {
+            left -= put
+            consumed += put
+        }
+    }
+
+    if consumed <= 0i64 { return }
+    let to_deduct: i64 = consumed
+    for i in 0u64..w.scratch.energy_src_cable.len() {
+        if to_deduct <= 0i64 { break }
+        let ki: u64 = w.scratch.energy_src_cable[i].to_u64()
+        let amt: i64 = w.scratch.energy_src_amt[i]
+        let spent: i64 = std.num.min(amt, std.num.min(to_deduct, w.cables[ki].energy))
+        w.cables[ki].energy -= spent
+        to_deduct -= spent
+        w.dirty = true
+    }
+    let _ = check_and_consume_rf(mut w, ci, op_cost)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Logic Channel
+// ---------------------------------------------------------------------------
+
+priv fn eval_sensor(w: XNetWorld, sn: RsSensor, pos: Pos3, face: u8) -> bool needs { XnRead } {
+    let rhs: i64 = sn.amount.to_i64()
+    match sn.mode {
+        .Off => false,
+        .Item => {
+            if !any_has_item_handler(w, pos, face) { return false }
+            let slots: [ExtItemSlot; 64] = [ExtItemSlot { raw_slot: 0u16, stack: ItemStack.empty() }; 64]
+            let n_u: u64 = any_read_item_slots(w, pos, face, mut slots).to_u64()
+            let n: u64 = if n_u > MAX_SCAN_ITEM_SLOTS { MAX_SCAN_ITEM_SLOTS } else { n_u }
+            let max_needed: i64 = rhs + 1i64
+            let cnt: i64 = 0i64
+            for i in 0u64..n {
+                let st: ItemStack = slots[i].stack
+                if ItemStack.is_empty(st) { continue }
+                if sn.filter.hash != 0u64 && st.key.hash != sn.filter.hash { continue }
+                cnt += st.count
+                if cnt >= max_needed { break }
+            }
+            Operator.eval(sn.op, cnt, rhs)
+        },
+        .Fluid => {
+            if !XnRead.has_fluid_handler(pos, face) { return false }
+            let wf: u64 = if sn.filter.hash != 0u64 { ItemCatalog.fluid_for_item(w.catalog, sn.filter.hash) } else { 0u64 }
+            if sn.filter.hash != 0u64 && wf == 0u64 { return Operator.eval(sn.op, 0i64, rhs) }
+            let cnt: i64 = count_matching_fluid(pos, face, wf)
+            Operator.eval(sn.op, cnt, rhs)
+        },
+        .Energy => {
+            let (present, stored, _cap, _ce, _ci, _rh) = any_energy_info(w, pos, face)
+            if !present { return false }
+            Operator.eval(sn.op, stored, rhs)
+        },
+        .Rs => {
+            let sig: u8 = XnRead.redstone_signal_at(pos, face)
+            Operator.eval(sn.op, sig.to_i64(), rhs)
+        },
+    }
+}
+
+/// Sets `power_out[side]` on connector `w.cables[ki]` and emits `XnWrite.set_redstone_sided` when changed.
+pub fn set_connector_power_out(mut w: XNetWorld, ki: u64, side: u8, power: u8) needs { XnWrite } {
+    if ki >= w.cables.len() || side >= 6u8 { return }
+    let p: u8 = if power > 15u8 { 15u8 } else { power }
+    if w.cables[ki].power_out[side.to_u64()] == p { return }
+    w.cables[ki].power_out[side.to_u64()] = p
+    w.dirty = true
+    let po: [u8; 6] = w.cables[ki].power_out
+    XnWrite.set_redstone_sided(w.cables[ki].pos, po, po)
+}
+
+priv fn tick_logic_channel(mut w: XNetWorld, ci: u64, ch: u64) needs { XnRead, XnWrite } {
+    collect_channel_endpoints(mut w, ci, ch, .Logic)
+    let active_colors: u16 = w.controllers[ci].colors
+    let colors: u16 = 0u16
+
+    // Evaluate all local sensors (retaining last `color_mask` for unloaded chunks, matching upstream).
+    let s_len: u64 = w.scratch.extractors.len()
+    for i in 0u64..s_len {
+        let ep: ResolvedEp = w.scratch.extractors[i]
+        let eci: u64 = ep.ctrl_idx.to_u64()
+        let ech: u64 = ep.ch_idx.to_u64()
+        let eei: u64 = ep.entry_idx.to_u64()
+        let .Logic { s: ls } = w.controllers[eci].channels[ech].connectors[eei].kind else { continue }
+        if !XnRead.is_loaded(ep.conn_pos) || !XnRead.is_loaded(ep.target_pos) {
+            colors = colors | ls.color_mask
+            continue
+        }
+        let sc: u16 = 0u16
+        if ep_check_rs(mut w, ep, active_colors) {
+            for si in 0u64..LOGIC_SENSORS {
+                let sn: RsSensor = ls.sensors[si]
+                if sn.mode != .Off && sn.output_color < LOGIC_COLOR_COUNT {
+                    if eval_sensor(w, sn, ep.target_pos, ep.access_face) {
+                        sc = sc | (1u16 << sn.output_color.to_u16())
+                    }
+                }
+            }
+        }
+        if sc != ls.color_mask {
+            let nls: LogicConnSettings = ls
+            nls.color_mask = sc
+            w.controllers[eci].channels[ech].connectors[eei].kind = .Logic { s: nls }
+            w.dirty = true
+        }
+        colors = colors | sc
+    }
+    w.controllers[ci].channels[ch].colors = colors
+
+    // Evaluate all local + routed outputs.
+    let o_len: u64 = w.scratch.consumers.len()
+    for i in 0u64..o_len {
+        let ep: ResolvedEp = w.scratch.consumers[i]
+        if !XnRead.is_loaded(ep.conn_pos) || !XnRead.is_loaded(ep.target_pos) { continue }
+        let eci: u64 = ep.ctrl_idx.to_u64()
+        let ech: u64 = ep.ch_idx.to_u64()
+        let eei: u64 = ep.entry_idx.to_u64()
+        let .Logic { s: ls } = w.controllers[eci].channels[ech].connectors[eei].kind else { continue }
+        let pout: u8 = 0u8
+        if ep_check_rs(mut w, ep, active_colors) {
+            let ro: RsOutput = ls.output
+            let in1: bool = ro.in1 < 16u8 && (colors & (1u16 << ro.in1.to_u16())) != 0u16
+            let in2: bool = ro.in2 < 16u8 && (colors & (1u16 << ro.in2.to_u16())) != 0u16
+            if apply_logic_filter(mut ro, in1, in2) {
+                pout = ro.redstone_out
+            }
+            if ro != ls.output {
+                let nls: LogicConnSettings = ls
+                nls.output = ro
+                w.controllers[eci].channels[ech].connectors[eei].kind = .Logic { s: nls }
+                w.dirty = true
+            }
+        }
+        set_connector_power_out(mut w, ep.cable_idx.to_u64(), ep.conn_side, pout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Controller & World tick
+// ---------------------------------------------------------------------------
+
+/// Ticks a single Controller `w.controllers[ci]` (matching upstream `TileEntityController.tickServer`).
+pub fn tick_controller(mut w: XNetWorld, ci: u64) needs { XnRead, XnWrite } {
+    if ci >= w.controllers.len() { return }
+    w.controllers[ci].recv_this_tick = 0i64
+    let pos: Pos3 = w.controllers[ci].pos
+    if !XnRead.is_loaded(pos) { return }
+
+    let err: bool = w.controllers[ci].error
+    let err_b: u8 = if err { 1u8 } else { 0u8 }
+    if w.controllers[ci].synced_error != err_b {
+        w.controllers[ci].synced_error = err_b
+        let sn: str = machine_block_state_name(BLK_CONTROLLER, w.controllers[ci].facing, err)
+        XnWrite.set_block_state_name(pos, sn)
+    }
+    if err { return }
+
+    w.controllers[ci].out_of_rf = false
+    if !check_and_consume_rf(mut w, ci, w.config.controller_rft) {
+        return
+    }
+
+    let new_colors: u16 = 0u16
+    let ch_cost: i64 = w.config.controller_channel_rft
+    for ch in 0u64..MAX_CHANNELS {
+        let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+        if ct == .None || !w.controllers[ci].channels[ch].enabled { continue }
+        if check_and_consume_rf(mut w, ci, ch_cost) {
+            match ct {
+                .Item => tick_item_channel(mut w, ci, ch),
+                .Fluid => tick_fluid_channel(mut w, ci, ch),
+                .Energy => tick_energy_channel(mut w, ci, ch),
+                .Logic => tick_logic_channel(mut w, ci, ch),
+                .None => {},
+            }
+        }
+        if ct == .Logic {
+            new_colors = new_colors | w.controllers[ci].channels[ch].colors
+        }
+    }
+    if new_colors != w.controllers[ci].colors {
+        w.controllers[ci].colors = new_colors
+        w.dirty = true
+    }
+}
+
+/// Runs one full authoritative server tick of XNet (topology rebuild if dirty, wireless expiry,
+/// wireless routers, router error-state sync, and all controllers).
+pub fn tick_world(mut w: XNetWorld) needs { XnRead, XnWrite } {
+    ensure_topology(mut w)
+
+    // Sync Router error blockstates when changed.
+    for ri in 0u64..w.routers.len() {
+        let pos: Pos3 = w.routers[ri].pos
+        if !XnRead.is_loaded(pos) { continue }
+        let eb: u8 = if w.routers[ri].error { 1u8 } else { 0u8 }
+        if w.routers[ri].synced_error != eb {
+            w.routers[ri].synced_error = eb
+            let sn: str = machine_block_state_name(BLK_ROUTER, w.routers[ri].facing, w.routers[ri].error)
+            XnWrite.set_block_state_name(pos, sn)
+        }
+    }
+
+    // 10-tick wireless expiry sweep (upstream `ForgeEventHandlers.onWorldTick`).
+    w.wireless_tick_cnt -= 1i32
+    if w.wireless_tick_cnt <= 0i32 {
+        w.wireless_tick_cnt = WIRELESS_TICK_INTERVAL
+        tick_wireless_expiry(mut w, WIRELESS_TICK_INTERVAL)
+    }
+
+    // Wireless routers (antenna check + channel broadcast).
+    tick_wireless_routers(mut w)
+
+    // Controllers (all 8 channels each).
+    let nctrl: u64 = w.controllers.len()
+    for ci in 0u64..nctrl {
+        tick_controller(mut w, ci)
+    }
+}

@@ -1,0 +1,322 @@
+namespace xnet
+
+// Complete upstream `Config.java` configuration model (all 19 server + client options)
+// with exact defaults, min/max clamping, and `Save.cfg_get` / `Save.cfg_set` persistence.
+
+/// Upper bound shared by upstream `Config.java` integer options (`1_000_000_000`).
+pub const CFG_INT_MAX: i64 = 1_000_000_000i64
+
+/// Complete XNet server and client configuration matching upstream `Config.java`.
+pub struct XNetConfig {
+    /// Maximum RF/FE a Controller can store (`1..=1e9`, default `100000`).
+    pub controller_max_rf: i64
+    /// Maximum RF/FE a Controller can receive per tick (`1..=1e9`, default `1000`).
+    pub controller_rf_per_tick: i64
+    /// Maximum RF/FE a Wireless Router can store (`1..=1e9`, default `100000`).
+    pub wireless_router_max_rf: i64
+    /// Maximum RF/FE a Wireless Router can receive per tick (`1..=1e9`, default `5000`).
+    pub wireless_router_rf_per_tick: i64
+    /// RF/FE per publish cycle (every 10 ticks) per channel for tier 1 antenna (`0..=1e9`, default `20`).
+    pub wireless1_rf_per_channel: i64
+    /// RF/FE per publish cycle (every 10 ticks) per channel for tier 2 antenna (`0..=1e9`, default `50`).
+    pub wireless2_rf_per_channel: i64
+    /// RF/FE per publish cycle (every 10 ticks) per channel for infinite dish (`0..=1e9`, default `200`).
+    pub wireless_inf_rf_per_channel: i64
+    /// Maximum RF/FE a normal Connector can buffer (`1..=1e9`, default `50000`).
+    pub max_rf_connector: i64
+    /// Maximum RF/FE an Advanced Connector can buffer (`1..=1e9`, default `500000`).
+    pub max_rf_advanced_connector: i64
+    /// Maximum RF/FE transfer rate per tick for a normal Connector (`1..=1e9`, default `10000`).
+    pub max_rf_rate_normal: i64
+    /// Maximum RF/FE transfer rate per tick for an Advanced Connector (`1..=1e9`, default `100000`).
+    pub max_rf_rate_advanced: i64
+    /// Maximum fluid (mB) per operation for a normal Connector (`1..=1e9`, default `1000`).
+    pub max_fluid_rate_normal: i64
+    /// Maximum fluid (mB) per operation for an Advanced Connector (`1..=1e9`, default `5000`).
+    pub max_fluid_rate_advanced: i64
+    /// Maximum distinct published channels on one routing network (`1..=1e9`, default `32`).
+    pub max_published_channels: i64
+    /// Maximum copy/paste JSON size in bytes (`-1` = unlimited up to packet cap, default `-1`).
+    pub controller_max_paste: i64
+    /// Constant RF/FE per tick consumed by an active Controller (`0..=1e9`, default `0`).
+    pub controller_rft: i64
+    /// RF/FE per tick consumed per enabled channel (`0..=1e9`, default `1`).
+    pub controller_channel_rft: i64
+    /// RF/FE consumed per channel transfer operation (`0..=1e9`, default `2`).
+    pub controller_operation_rft: i64
+    /// Range in blocks for a tier 1 antenna (1 Antenna on Antenna Base, default `100`).
+    pub antenna_tier1_range: i64
+    /// Range in blocks for a tier 2 antenna (2 Antennas on Antenna Base, default `500`).
+    pub antenna_tier2_range: i64
+    /// Client option: also highlight non-facaded cables while sneaking and holding a cable (`true`).
+    pub show_non_facaded_while_sneaking: bool
+    /// Block IDs treated as unsided when scoring whole-channel pastes.
+    pub unsided_blocks: Vec<str>
+}
+
+priv fn default_unsided_blocks() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(6u64)
+    v.push("minecraft:chest")
+    v.push("minecraft:trapped_chest")
+    v.push("minecraft:barrel")
+    v.push("rftools:modular_storage")
+    v.push("rftools:storage_scanner")
+    v.push("rftools:pearl_injector")
+    v
+}
+
+/// Returns the default `XNetConfig` matching upstream `Config.java`.
+pub fn XNetConfig.defaults() -> XNetConfig {
+    XNetConfig {
+        controller_max_rf: 100_000i64,
+        controller_rf_per_tick: 1_000i64,
+        wireless_router_max_rf: 100_000i64,
+        wireless_router_rf_per_tick: 5_000i64,
+        wireless1_rf_per_channel: 20i64,
+        wireless2_rf_per_channel: 50i64,
+        wireless_inf_rf_per_channel: 200i64,
+        max_rf_connector: 50_000i64,
+        max_rf_advanced_connector: 500_000i64,
+        max_rf_rate_normal: 10_000i64,
+        max_rf_rate_advanced: 100_000i64,
+        max_fluid_rate_normal: 1_000i64,
+        max_fluid_rate_advanced: 5_000i64,
+        max_published_channels: 32i64,
+        controller_max_paste: -1i64,
+        controller_rft: 0i64,
+        controller_channel_rft: 1i64,
+        controller_operation_rft: 2i64,
+        antenna_tier1_range: 100i64,
+        antenna_tier2_range: 500i64,
+        show_non_facaded_while_sneaking: true,
+        unsided_blocks: default_unsided_blocks(),
+    }
+}
+
+/// Returns a deep copy of `c`.
+pub fn XNetConfig.clone_cfg(c: XNetConfig) -> XNetConfig {
+    let ub: Vec<str> = Vec.with_capacity<str>(c.unsided_blocks.len())
+    for i in 0u64..c.unsided_blocks.len() {
+        ub.push(c.unsided_blocks[i].clone())
+    }
+    XNetConfig {
+        controller_max_rf: c.controller_max_rf,
+        controller_rf_per_tick: c.controller_rf_per_tick,
+        wireless_router_max_rf: c.wireless_router_max_rf,
+        wireless_router_rf_per_tick: c.wireless_router_rf_per_tick,
+        wireless1_rf_per_channel: c.wireless1_rf_per_channel,
+        wireless2_rf_per_channel: c.wireless2_rf_per_channel,
+        wireless_inf_rf_per_channel: c.wireless_inf_rf_per_channel,
+        max_rf_connector: c.max_rf_connector,
+        max_rf_advanced_connector: c.max_rf_advanced_connector,
+        max_rf_rate_normal: c.max_rf_rate_normal,
+        max_rf_rate_advanced: c.max_rf_rate_advanced,
+        max_fluid_rate_normal: c.max_fluid_rate_normal,
+        max_fluid_rate_advanced: c.max_fluid_rate_advanced,
+        max_published_channels: c.max_published_channels,
+        controller_max_paste: c.controller_max_paste,
+        controller_rft: c.controller_rft,
+        controller_channel_rft: c.controller_channel_rft,
+        controller_operation_rft: c.controller_operation_rft,
+        antenna_tier1_range: c.antenna_tier1_range,
+        antenna_tier2_range: c.antenna_tier2_range,
+        show_non_facaded_while_sneaking: c.show_non_facaded_while_sneaking,
+        unsided_blocks: move ub,
+    }
+}
+
+/// Clamps all fields of `c` to upstream `Config.java` ranges.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.clamp_all(mut c: XNetConfig) {
+    c.controller_max_rf = clamp_i64(c.controller_max_rf, 1i64, CFG_INT_MAX)
+    c.controller_rf_per_tick = clamp_i64(c.controller_rf_per_tick, 1i64, CFG_INT_MAX)
+    c.wireless_router_max_rf = clamp_i64(c.wireless_router_max_rf, 1i64, CFG_INT_MAX)
+    c.wireless_router_rf_per_tick = clamp_i64(c.wireless_router_rf_per_tick, 1i64, CFG_INT_MAX)
+    c.wireless1_rf_per_channel = clamp_i64(c.wireless1_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.wireless2_rf_per_channel = clamp_i64(c.wireless2_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.wireless_inf_rf_per_channel = clamp_i64(c.wireless_inf_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.max_rf_connector = clamp_i64(c.max_rf_connector, 1i64, CFG_INT_MAX)
+    c.max_rf_advanced_connector = clamp_i64(c.max_rf_advanced_connector, 1i64, CFG_INT_MAX)
+    c.max_rf_rate_normal = clamp_i64(c.max_rf_rate_normal, 1i64, CFG_INT_MAX)
+    c.max_rf_rate_advanced = clamp_i64(c.max_rf_rate_advanced, 1i64, CFG_INT_MAX)
+    c.max_fluid_rate_normal = clamp_i64(c.max_fluid_rate_normal, 1i64, CFG_INT_MAX)
+    c.max_fluid_rate_advanced = clamp_i64(c.max_fluid_rate_advanced, 1i64, CFG_INT_MAX)
+    c.max_published_channels = clamp_i64(c.max_published_channels, 1i64, CFG_INT_MAX)
+    c.controller_max_paste = clamp_i64(c.controller_max_paste, -1i64, CFG_INT_MAX)
+    c.controller_rft = clamp_i64(c.controller_rft, 0i64, CFG_INT_MAX)
+    c.controller_channel_rft = clamp_i64(c.controller_channel_rft, 0i64, CFG_INT_MAX)
+    c.controller_operation_rft = clamp_i64(c.controller_operation_rft, 0i64, CFG_INT_MAX)
+    c.antenna_tier1_range = clamp_i64(c.antenna_tier1_range, 0i64, CFG_INT_MAX)
+    c.antenna_tier2_range = clamp_i64(c.antenna_tier2_range, 0i64, CFG_INT_MAX)
+}
+
+/// Sets all RF/FE operating costs to `0` (convenience preset for standalone vanilla packs).
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.set_zero_fe_mode(mut c: XNetConfig) {
+    c.controller_rft = 0i64
+    c.controller_channel_rft = 0i64
+    c.controller_operation_rft = 0i64
+    c.wireless1_rf_per_channel = 0i64
+    c.wireless2_rf_per_channel = 0i64
+    c.wireless_inf_rf_per_channel = 0i64
+}
+
+/// Returns `true` when every RF/FE operating cost is `0`.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.is_zero_fe_mode(c: XNetConfig) -> bool {
+    c.controller_rft == 0i64
+        && c.controller_channel_rft == 0i64
+        && c.controller_operation_rft == 0i64
+        && c.wireless1_rf_per_channel == 0i64
+        && c.wireless2_rf_per_channel == 0i64
+        && c.wireless_inf_rf_per_channel == 0i64
+}
+
+/// Returns the max RF/FE transfer rate for a normal or advanced connector.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.max_rf_rate(c: XNetConfig, advanced: bool) -> i64 {
+    if advanced { c.max_rf_rate_advanced } else { c.max_rf_rate_normal }
+}
+
+/// Returns the max RF/FE buffer capacity for a normal or advanced connector.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.max_rf_buf(c: XNetConfig, advanced: bool) -> i64 {
+    if advanced { c.max_rf_advanced_connector } else { c.max_rf_connector }
+}
+
+/// Returns the max fluid (mB) transfer rate per operation for a normal or advanced connector.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.max_fluid_rate(c: XNetConfig, advanced: bool) -> i64 {
+    if advanced { c.max_fluid_rate_advanced } else { c.max_fluid_rate_normal }
+}
+
+/// Returns the RF/FE cost per published channel for `tier`.
+@budget(max_heap_allocs: 0)
+pub fn XNetConfig.wireless_rf_for_tier(c: XNetConfig, tier: AntennaTier) -> i64 {
+    match tier {
+        .Tier1 => c.wireless1_rf_per_channel,
+        .Tier2 => c.wireless2_rf_per_channel,
+        .TierInf => c.wireless_inf_rf_per_channel,
+        .Invalid => 0i64,
+    }
+}
+
+/// Returns `true` when `block_id` is listed in `unsided_blocks`.
+pub fn XNetConfig.is_unsided(c: XNetConfig, block_id: str) -> bool {
+    if block_id.is_empty() { return false }
+    for i in 0u64..c.unsided_blocks.len() {
+        if c.unsided_blocks[i] == block_id { return true }
+    }
+    false
+}
+
+/// Joins `unsided_blocks` as a comma-separated string.
+pub fn XNetConfig.unsided_csv(c: XNetConfig) -> str {
+    std.text.join(c.unsided_blocks, ",")
+}
+
+/// Parses a comma-separated `unsidedBlocks` string (bounded to 128 entries).
+pub fn parse_unsided_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts: Vec<str> = raw.split(",")
+    for i in 0u64..parts.len() {
+        if out.len() >= 128u64 { break }
+        let t: str = parts[i].trim()
+        if !t.is_empty() && t.len() <= 128u64 {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Parses a signed 64-bit integer with optional leading `-`, returning `.None` on bad input.
+pub fn parse_i64_strict(s: str) -> Option<i64> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let raw: [u8] = t
+    let neg: bool = raw[0u64] == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= raw.len() { return .None }
+    let acc: i64 = 0i64
+    for i in start..raw.len() {
+        let ch: u8 = raw[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d: i64 = (ch - '0').to_i64()
+        if acc > (9_000_000_000_000_000i64 - d) / 10i64 { return .None }
+        acc = acc * 10i64 + d
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn cfg_read_i64(key: str, def_val: i64, lo: i64, hi: i64) -> i64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    if raw.is_empty() { return def_val }
+    match parse_i64_strict(raw) {
+        .Some(v) => clamp_i64(v, lo, hi),
+        .None => def_val,
+    }
+}
+
+priv fn cfg_read_bool(key: str, def_val: bool) -> bool needs { marrow.Save } {
+    let raw: str = ascii_lower(marrow.Save.cfg_get(key, "").trim())
+    if raw == "true" || raw == "1" || raw == "yes" { true }
+    else if raw == "false" || raw == "0" || raw == "no" { false }
+    else { def_val }
+}
+
+/// Loads `XNetConfig` from `marrow.Save` (`xnet.*` keys), clamping to valid ranges.
+pub fn XNetConfig.load() -> XNetConfig needs { marrow.Save } {
+    let c: XNetConfig = XNetConfig.defaults()
+    c.controller_max_rf = cfg_read_i64("xnet.controllerMaxRF", c.controller_max_rf, 1i64, CFG_INT_MAX)
+    c.controller_rf_per_tick = cfg_read_i64("xnet.controllerRfPerTick", c.controller_rf_per_tick, 1i64, CFG_INT_MAX)
+    c.wireless_router_max_rf = cfg_read_i64("xnet.wirelessRouterMaxRF", c.wireless_router_max_rf, 1i64, CFG_INT_MAX)
+    c.wireless_router_rf_per_tick = cfg_read_i64("xnet.wirelessRouterRfPerTick", c.wireless_router_rf_per_tick, 1i64, CFG_INT_MAX)
+    c.wireless1_rf_per_channel = cfg_read_i64("xnet.wireless1RfPerChannel", c.wireless1_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.wireless2_rf_per_channel = cfg_read_i64("xnet.wireless2RfPerChannel", c.wireless2_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.wireless_inf_rf_per_channel = cfg_read_i64("xnet.wirelessInfRfPerChannel", c.wireless_inf_rf_per_channel, 0i64, CFG_INT_MAX)
+    c.max_rf_connector = cfg_read_i64("xnet.maxRfConnector", c.max_rf_connector, 1i64, CFG_INT_MAX)
+    c.max_rf_advanced_connector = cfg_read_i64("xnet.maxRfAdvancedConnector", c.max_rf_advanced_connector, 1i64, CFG_INT_MAX)
+    c.max_rf_rate_normal = cfg_read_i64("xnet.maxRfRateNormal", c.max_rf_rate_normal, 1i64, CFG_INT_MAX)
+    c.max_rf_rate_advanced = cfg_read_i64("xnet.maxRfRateAdvanced", c.max_rf_rate_advanced, 1i64, CFG_INT_MAX)
+    c.max_fluid_rate_normal = cfg_read_i64("xnet.maxFluidRateNormal", c.max_fluid_rate_normal, 1i64, CFG_INT_MAX)
+    c.max_fluid_rate_advanced = cfg_read_i64("xnet.maxFluidRateAdvanced", c.max_fluid_rate_advanced, 1i64, CFG_INT_MAX)
+    c.max_published_channels = cfg_read_i64("xnet.maxPublishedChannels", c.max_published_channels, 1i64, CFG_INT_MAX)
+    c.controller_max_paste = cfg_read_i64("xnet.controllerMaxPaste", c.controller_max_paste, -1i64, CFG_INT_MAX)
+    c.controller_rft = cfg_read_i64("xnet.controllerRFPerTick", c.controller_rft, 0i64, CFG_INT_MAX)
+    c.controller_channel_rft = cfg_read_i64("xnet.controllerChannelRFT", c.controller_channel_rft, 0i64, CFG_INT_MAX)
+    c.controller_operation_rft = cfg_read_i64("xnet.controllerOperationRFT", c.controller_operation_rft, 0i64, CFG_INT_MAX)
+    c.antenna_tier1_range = cfg_read_i64("xnet.antennaTier1Range", c.antenna_tier1_range, 0i64, CFG_INT_MAX)
+    c.antenna_tier2_range = cfg_read_i64("xnet.antennaTier2Range", c.antenna_tier2_range, 0i64, CFG_INT_MAX)
+    c.show_non_facaded_while_sneaking = cfg_read_bool("xnet.showNonFacadedCablesWhileSneaking", c.show_non_facaded_while_sneaking)
+    let ub_raw: str = marrow.Save.cfg_get("xnet.unsidedBlocks", "")
+    if !ub_raw.is_empty() {
+        c.unsided_blocks = parse_unsided_csv(ub_raw)
+    }
+    c
+}
+
+/// Persists `c` to `marrow.Save` (`xnet.*` keys).
+pub fn XNetConfig.save(c: XNetConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("xnet.controllerMaxRF", "${c.controller_max_rf}")
+    marrow.Save.cfg_set("xnet.controllerRfPerTick", "${c.controller_rf_per_tick}")
+    marrow.Save.cfg_set("xnet.wirelessRouterMaxRF", "${c.wireless_router_max_rf}")
+    marrow.Save.cfg_set("xnet.wirelessRouterRfPerTick", "${c.wireless_router_rf_per_tick}")
+    marrow.Save.cfg_set("xnet.wireless1RfPerChannel", "${c.wireless1_rf_per_channel}")
+    marrow.Save.cfg_set("xnet.wireless2RfPerChannel", "${c.wireless2_rf_per_channel}")
+    marrow.Save.cfg_set("xnet.wirelessInfRfPerChannel", "${c.wireless_inf_rf_per_channel}")
+    marrow.Save.cfg_set("xnet.maxRfConnector", "${c.max_rf_connector}")
+    marrow.Save.cfg_set("xnet.maxRfAdvancedConnector", "${c.max_rf_advanced_connector}")
+    marrow.Save.cfg_set("xnet.maxRfRateNormal", "${c.max_rf_rate_normal}")
+    marrow.Save.cfg_set("xnet.maxRfRateAdvanced", "${c.max_rf_rate_advanced}")
+    marrow.Save.cfg_set("xnet.maxFluidRateNormal", "${c.max_fluid_rate_normal}")
+    marrow.Save.cfg_set("xnet.maxFluidRateAdvanced", "${c.max_fluid_rate_advanced}")
+    marrow.Save.cfg_set("xnet.maxPublishedChannels", "${c.max_published_channels}")
+    marrow.Save.cfg_set("xnet.controllerMaxPaste", "${c.controller_max_paste}")
+    marrow.Save.cfg_set("xnet.controllerRFPerTick", "${c.controller_rft}")
+    marrow.Save.cfg_set("xnet.controllerChannelRFT", "${c.controller_channel_rft}")
+    marrow.Save.cfg_set("xnet.controllerOperationRFT", "${c.controller_operation_rft}")
+    marrow.Save.cfg_set("xnet.antennaTier1Range", "${c.antenna_tier1_range}")
+    marrow.Save.cfg_set("xnet.antennaTier2Range", "${c.antenna_tier2_range}")
+    marrow.Save.cfg_set("xnet.showNonFacadedCablesWhileSneaking", if c.show_non_facaded_while_sneaking { "true" } else { "false" })
+    marrow.Save.cfg_set("xnet.unsidedBlocks", XNetConfig.unsided_csv(c))
+}

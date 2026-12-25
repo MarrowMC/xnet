@@ -1,0 +1,171 @@
+namespace xnet
+
+// Client-side 3D world overlay renderer using SDK `batch3d` + `marrow.Gpu.line_draw`:
+// 1. `CableWorldRenderer`: when holding any cable, connector, or facade in main hand,
+//    draws x-ray (`BEAM_NO_DEPTH`) colored wireframes of facaded cables within 20 blocks
+//    (and non-facaded cables while sneaking when `showNonFacadedCablesWhileSneaking` is true).
+// 2. Double-click block highlight from `GuiController` (5 seconds = 100 client ticks).
+//
+// Note: actual 3D cable/connector geometry is chunk-baked directly by Minecraft via
+// `MBSP` `none|cable|block` multipart blockstates, and facades are chunk-baked via
+// `Gpu.set_block_mimic` (full vanilla AO, lighting, and biome tint).
+
+priv const XRAY_RADIUS: i32 = 20i32
+priv const MAX_LINE_SEGS: u64 = 16_384u64
+
+/// Reusable client-side render scratch buffer (no GPU handles to leak).
+pub struct XnRenderState {
+    /// Reusable line segment scratch buffer.
+    pub lines: Vec<marrow.BeamSegment>
+    /// Highlighted block position (from `GuiController` double-click).
+    pub highlight_pos: Pos3
+    /// Client tick when `highlight_pos` expires (`0` = inactive).
+    pub highlight_until: u64
+}
+
+/// Creates a fresh `XnRenderState`.
+pub fn XnRenderState.new() -> XnRenderState {
+    XnRenderState {
+        lines: Vec.new<marrow.BeamSegment>(),
+        highlight_pos: pos3(0i32, 0i32, 0i32, 0i32),
+        highlight_until: 0u64,
+    }
+}
+
+priv fn push_seg(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: marrow.CameraPose,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+) {
+    if out.len() >= MAX_LINE_SEGS { return }
+    let c_le: u32 = marrow.pack_rgba_le(rgba)
+    out.push(marrow.BeamSegment {
+        rel_start: [(x0 - cam.x).to_f32(), (y0 - cam.y).to_f32(), (z0 - cam.z).to_f32()],
+        width: width_px,
+        rel_end: [(x1 - cam.x).to_f32(), (y1 - cam.y).to_f32(), (z1 - cam.z).to_f32()],
+        glow_or_dash: 0.0f32,
+        rgba_start: c_le,
+        rgba_end: c_le,
+        uv_flags: [flags | marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    })
+}
+
+/// Appends the 12 edges of an axis-aligned box in world coordinates to `out`.
+pub fn push_wire_box(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: marrow.CameraPose,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    rgba: u32,
+    width_px: f32,
+    xray: bool,
+) {
+    let fl: u16 = if xray { marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH } else { marrow.BEAM_PIXEL_WIDTH }
+    push_seg(mut out, cam, x0, y0, z0, x1, y0, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y0, z0, x1, y0, z1, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y0, z1, x0, y0, z1, rgba, width_px, fl)
+    push_seg(mut out, cam, x0, y0, z1, x0, y0, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x0, y1, z0, x1, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y1, z0, x1, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y1, z1, x0, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, cam, x0, y1, z1, x0, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x0, y0, z0, x0, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y0, z0, x1, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, cam, x1, y0, z1, x1, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, cam, x0, y0, z1, x0, y1, z1, rgba, width_px, fl)
+}
+
+priv fn push_cable_wire(mut out: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, pos: Pos3, sides: [ConnType; 6], rgba: u32) {
+    let bx: f64 = pos.x.to_f64()
+    let by: f64 = pos.y.to_f64()
+    let bz: f64 = pos.z.to_f64()
+    let o0: f64 = 0.4f64
+    let o1: f64 = 0.6f64
+    let p: f64 = 0.1f64
+    let q0: f64 = 0.2f64
+    let q1: f64 = 0.8f64
+    let w: f32 = 1.5f32
+    push_wire_box(mut out, cam, bx + o0, by + o0, bz + o0, bx + o1, by + o1, bz + o1, rgba, w, true)
+    if sides[0u64] != .None {
+        let y0: f64 = if sides[0u64] == .Block { p } else { 0.0f64 }
+        push_wire_box(mut out, cam, bx + o0, by + y0, bz + o0, bx + o1, by + o0, bz + o1, rgba, w, true)
+        if sides[0u64] == .Block { push_wire_box(mut out, cam, bx + q0, by, bz + q0, bx + q1, by + p, bz + q1, rgba, w, true) }
+    }
+    if sides[1u64] != .None {
+        let y1: f64 = if sides[1u64] == .Block { 1.0f64 - p } else { 1.0f64 }
+        push_wire_box(mut out, cam, bx + o0, by + o1, bz + o0, bx + o1, by + y1, bz + o1, rgba, w, true)
+        if sides[1u64] == .Block { push_wire_box(mut out, cam, bx + q0, by + 1.0f64 - p, bz + q0, bx + q1, by + 1.0f64, bz + q1, rgba, w, true) }
+    }
+    if sides[2u64] != .None {
+        let z0: f64 = if sides[2u64] == .Block { p } else { 0.0f64 }
+        push_wire_box(mut out, cam, bx + o0, by + o0, bz + z0, bx + o1, by + o1, bz + o0, rgba, w, true)
+        if sides[2u64] == .Block { push_wire_box(mut out, cam, bx + q0, by + q0, bz, bx + q1, by + q1, bz + p, rgba, w, true) }
+    }
+    if sides[3u64] != .None {
+        let z1: f64 = if sides[3u64] == .Block { 1.0f64 - p } else { 1.0f64 }
+        push_wire_box(mut out, cam, bx + o0, by + o0, bz + o1, bx + o1, by + o1, bz + z1, rgba, w, true)
+        if sides[3u64] == .Block { push_wire_box(mut out, cam, bx + q0, by + q0, bz + 1.0f64 - p, bx + q1, by + q1, bz + 1.0f64, rgba, w, true) }
+    }
+    if sides[4u64] != .None {
+        let x0: f64 = if sides[4u64] == .Block { p } else { 0.0f64 }
+        push_wire_box(mut out, cam, bx + x0, by + o0, bz + o0, bx + o0, by + o1, bz + o1, rgba, w, true)
+        if sides[4u64] == .Block { push_wire_box(mut out, cam, bx, by + q0, bz + q0, bx + p, by + q1, bz + q1, rgba, w, true) }
+    }
+    if sides[5u64] != .None {
+        let x1: f64 = if sides[5u64] == .Block { 1.0f64 - p } else { 1.0f64 }
+        push_wire_box(mut out, cam, bx + o1, by + o0, bz + o0, bx + x1, by + o1, bz + o1, rgba, w, true)
+        if sides[5u64] == .Block { push_wire_box(mut out, cam, bx + 1.0f64 - p, by + q0, bz + q0, bx + 1.0f64, by + q1, bz + q1, rgba, w, true) }
+    }
+}
+
+priv fn iabs(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+/// Submits x-ray cable wireframes and the 5-second highlighted block box for the current frame.
+pub fn submit_world_overlays(
+    mut rs: XnRenderState,
+    w: XNetWorld,
+    held_main_hash: u64,
+    sneaking: bool,
+    now_client_tick: u64,
+) -> u32 needs { marrow.Gpu } {
+    rs.lines.clear()
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+
+    if rs.highlight_until > 0u64 && now_client_tick <= rs.highlight_until && rs.highlight_pos.dim == cam.dim {
+        let x: f64 = rs.highlight_pos.x.to_f64()
+        let y: f64 = rs.highlight_pos.y.to_f64()
+        let z: f64 = rs.highlight_pos.z.to_f64()
+        let pad: f64 = 0.015f64
+        let pulse_col: u32 = if (now_client_tick / 5u64) % 2u64 == 0u64 { 0xFF44_44FFu32 } else { 0xFFFF_44FFu32 }
+        push_wire_box(mut rs.lines, cam, x - pad, y - pad, z - pad, x + 1.0f64 + pad, y + 1.0f64 + pad, z + 1.0f64 + pad, pulse_col, 3.0f32, true)
+    }
+
+    if is_cable_or_facade_item(held_main_hash) {
+        let show_plain: bool = sneaking && w.config.show_non_facaded_while_sneaking
+        let px: i32 = std.f64.floor(cam.x).to_i32()
+        let py: i32 = std.f64.floor(cam.y).to_i32()
+        let pz: i32 = std.f64.floor(cam.z).to_i32()
+        for i in 0u64..w.cables.len() {
+            let p: Pos3 = w.cables[i].pos
+            if p.dim != cam.dim { continue }
+            if iabs(p.x - px) > XRAY_RADIUS || iabs(p.y - py) > XRAY_RADIUS || iabs(p.z - pz) > XRAY_RADIUS {
+                continue
+            }
+            let facaded: bool = CableNode.is_facaded(w.cables[i])
+            if !facaded && !show_plain { continue }
+            let rgba: u32 = CableColor.xray_rgba(w.cables[i].color)
+            push_cable_wire(mut rs.lines, cam, p, w.cables[i].sides, rgba)
+            if rs.lines.len() >= MAX_LINE_SEGS { break }
+        }
+    }
+
+    if rs.lines.is_empty() { return 0u32 }
+    marrow.Gpu.line_draw(rs.lines.view_of(), false)
+    1u32
+}

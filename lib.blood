@@ -1,0 +1,19 @@
+namespace xnet
+
+// Clean-room, unofficial Marrow port of XNet (26.3-10.0.4, MIT)
+// for standalone vanilla Minecraft 26.4.1.
+// Original mod: Copyright (c) 2016 McJty and XNet contributors (https://github.com/McJtyMods/XNet).
+// Standalone Machine Frame and Filter Module compatibility: Copyright (c) 2019 McJtyMods (MIT).
+// Not made by, endorsed by, or affiliated with McJty, McJtyMods, or Mojang Studios.
+
+/// Mod version string matching `marrow.blood`.
+pub const MOD_VERSION: str = "0.0.1"
+
+/// Pinned upstream XNet version.
+pub const UPSTREAM_VERSION: str = "26.3-10.0.4"
+
+/// Pinned upstream Git commit SHA on `McJtyMods/XNet` (`26.3_neo` branch).
+pub const UPSTREAM_COMMIT: str = "8ba5f863a30b9007c3c88b4a2e91cd2cfae2d846"
+
+/// Pinned upstream Git commit SHA on `McJtyMods/RFToolsBase` (`26.3_neo` branch, MIT).
+pub const RFTOOLSBASE_COMMIT: str = "575ae9383c8311caaa3240eecbdc8b26858bf522"

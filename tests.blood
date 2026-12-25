@@ -1,0 +1,1227 @@
+namespace xnet
+
+// Comprehensive unit, SimHost, anti-exploit, save/load, JSON copy/paste,
+// `@budget(max_heap_allocs: 0)`, and 1,000-step randomized conservation fuzz tests.
+
+/// In-memory mock world backing `MockXnRead` and `MockXnWrite`.
+pub struct MockContainer {
+    /// Block position.
+    pub pos: Pos3
+    /// True when acting as a sided vanilla furnace (UP=0, SIDE=1, DOWN=[2,1]).
+    pub is_furnace: bool
+    /// Fixed 9-slot item inventory.
+    pub slots: [ItemStack; 9]
+    /// Number of active slots (`1..=9`).
+    pub slot_count: u64
+    /// Optional rejected item hash (for testing Round-Robin skip on rejection, #654).
+    pub reject_hash: u64
+}
+
+/// In-memory mock fluid tank.
+@derive(Copy, Eq)
+pub struct MockTank {
+    /// Block position.
+    pub pos: Pos3
+    /// Stored fluid hash (`0` when empty).
+    pub fluid: u64
+    /// Stored mB.
+    pub amount: i64
+    /// Capacity mB.
+    pub cap: i64
+}
+
+/// In-memory mock energy cell.
+@derive(Copy, Eq)
+pub struct MockCell {
+    /// Block position.
+    pub pos: Pos3
+    /// Stored RF/FE.
+    pub amount: i64
+    /// Capacity RF/FE.
+    pub cap: i64
+    /// Allow pull extraction.
+    pub can_ext: bool
+    /// Allow insertion.
+    pub can_ins: bool
+}
+
+/// Full deterministic mock environment for `XnRead` / `XnWrite`.
+pub struct MockEnv {
+    /// BlockState names by position.
+    pub blocks: Map<Pos3, str>
+    /// Unloaded positions.
+    pub unloaded: Set<Pos3>
+    /// Item containers.
+    pub containers: Vec<MockContainer>
+    /// Fluid tanks.
+    pub tanks: Vec<MockTank>
+    /// Energy cells.
+    pub cells: Vec<MockCell>
+    /// Incoming redstone signals emitted by external blocks.
+    pub rs_in: Map<Pos3, u8>
+    /// Last emitted sided redstone output from XNet connectors.
+    pub rs_out: Map<Pos3, [u8; 6]>
+    /// Item damage values keyed by `ItemKey`.
+    pub damages: Map<ItemKey, u32>
+    /// Item tags: `item_hash -> Vec<tag_hash>`.
+    pub tags: Map<u64, Vec<u64>>
+    /// Overflow drops (must stay 0 in normal conserved runs; tracked for total conservation).
+    pub dropped: Vec<ItemStack>
+    /// Last written blockstate names.
+    pub written_states: Map<Pos3, str>
+}
+
+priv fn MockEnv.new() -> MockEnv {
+    MockEnv {
+        blocks: Map.new<Pos3, str>(),
+        unloaded: Set.new<Pos3>(),
+        containers: Vec.new<MockContainer>(),
+        tanks: Vec.new<MockTank>(),
+        cells: Vec.new<MockCell>(),
+        rs_in: Map.new<Pos3, u8>(),
+        rs_out: Map.new<Pos3, [u8; 6]>(),
+        damages: Map.new<ItemKey, u32>(),
+        tags: Map.new<u64, Vec<u64>>(),
+        dropped: Vec.new<ItemStack>(),
+        written_states: Map.new<Pos3, str>(),
+    }
+}
+
+priv fn mock_add_chest(mut e: MockEnv, p: Pos3, nslots: u64) {
+    e.blocks.insert(p, "minecraft:chest[facing=north]")
+    e.containers.push(MockContainer { pos: p, is_furnace: false, slots: [ItemStack.empty(); 9], slot_count: nslots, reject_hash: 0u64 })
+}
+
+priv fn mock_add_furnace(mut e: MockEnv, p: Pos3) {
+    e.blocks.insert(p, "minecraft:furnace[facing=north,lit=false]")
+    e.containers.push(MockContainer { pos: p, is_furnace: true, slots: [ItemStack.empty(); 9], slot_count: 3u64, reject_hash: 0u64 })
+}
+
+priv fn mock_find_cont(e: MockEnv, p: Pos3) -> Option<u64> {
+    for i in 0u64..e.containers.len() { if e.containers[i].pos == p { return .Some(i) } }
+    .None
+}
+
+priv fn mock_find_tank(e: MockEnv, p: Pos3) -> Option<u64> {
+    for i in 0u64..e.tanks.len() { if e.tanks[i].pos == p { return .Some(i) } }
+    .None
+}
+
+priv fn mock_find_cell(e: MockEnv, p: Pos3) -> Option<u64> {
+    for i in 0u64..e.cells.len() { if e.cells[i].pos == p { return .Some(i) } }
+    .None
+}
+
+priv fn mock_set_slot(mut e: MockEnv, p: Pos3, slot: u64, st: ItemStack) {
+    if mock_find_cont(e, p) is .Some(i) { e.containers[i].slots[slot] = st }
+}
+
+priv fn mock_count_item(e: MockEnv, p: Pos3, hash: u64) -> i64 {
+    let .Some(i) = mock_find_cont(e, p) else { return 0i64 }
+    let tot: i64 = 0i64
+    for s in 0u64..e.containers[i].slot_count {
+        let st: ItemStack = e.containers[i].slots[s]
+        if !ItemStack.is_empty(st) && (hash == 0u64 || st.key.hash == hash) { tot += st.count }
+    }
+    tot
+}
+
+priv fn mock_total_items(e: MockEnv, w: XNetWorld) -> i64 {
+    let tot: i64 = 0i64
+    for i in 0u64..e.containers.len() {
+        for s in 0u64..e.containers[i].slot_count {
+            tot += e.containers[i].slots[s].count
+        }
+    }
+    for i in 0u64..e.dropped.len() { tot += e.dropped[i].count }
+    for ci in 0u64..w.controllers.len() {
+        for fs in 0u64..CTRL_FILTER_SLOTS { tot += w.controllers[ci].filter_slots[fs].count }
+    }
+    tot
+}
+
+priv fn mock_total_fluid(e: MockEnv) -> i64 {
+    let tot: i64 = 0i64
+    for i in 0u64..e.tanks.len() { tot += e.tanks[i].amount }
+    tot
+}
+
+priv fn mock_total_energy(e: MockEnv, w: XNetWorld) -> i64 {
+    let tot: i64 = 0i64
+    for i in 0u64..e.cells.len() { tot += e.cells[i].amount }
+    for i in 0u64..w.cables.len() { tot += w.cables[i].energy }
+    for i in 0u64..w.controllers.len() { tot += w.controllers[i].energy }
+    for i in 0u64..w.wireless_routers.len() { tot += w.wireless_routers[i].energy }
+    tot
+}
+
+priv fn mock_furnace_can_access(slot: u64, face: u8, insert: bool) -> bool {
+    if face == FACE_NONE { return true }
+    if face == FACE_UP { return slot == 0u64 }
+    if face == FACE_DOWN {
+        if insert { return false }
+        return slot == 2u64
+    }
+    slot == 1u64
+}
+
+priv layer MockXnRead(s: std.sync.Shared<std.sync.Mutex<MockEnv>>): XnRead {
+    fn is_loaded(pos: Pos3) -> bool {
+        std.sync.Shared.with_mutex<MockEnv, bool>(s, |mut e: MockEnv| -> bool { !e.unloaded.contains(pos) })
+    }
+    fn block_state_name(pos: Pos3) -> str {
+        std.sync.Shared.with_mutex<MockEnv, str>(s, |mut e: MockEnv| -> str {
+            if e.unloaded.contains(pos) { return "" }
+            match e.blocks.get_view(pos) { .Some(v) => "${v}", .None => "" }
+        })
+    }
+    fn block_icon_hash(pos: Pos3) -> u64 {
+        std.sync.Shared.with_mutex<MockEnv, u64>(s, |mut e: MockEnv| -> u64 {
+            match e.blocks.get_view(pos) {
+                .Some(v) => prim.id_hash_full(parse_block_state_id("${v}")),
+                .None => 0u64,
+            }
+        })
+    }
+    fn has_item_handler(pos: Pos3, _face: u8) -> bool {
+        std.sync.Shared.with_mutex<MockEnv, bool>(s, |mut e: MockEnv| -> bool { mock_find_cont(e, pos).is_some() })
+    }
+    fn read_item_slots(pos: Pos3, face: u8, mut out: [ExtItemSlot]) -> u32 {
+        let tmp: Vec<ExtItemSlot> = std.sync.Shared.with_mutex<MockEnv, Vec<ExtItemSlot>>(s, |mut e: MockEnv| -> Vec<ExtItemSlot> {
+            let v: Vec<ExtItemSlot> = Vec.new<ExtItemSlot>()
+            let .Some(i) = mock_find_cont(e, pos) else { return v }
+            if e.containers[i].is_furnace && face < 6u8 {
+                if face == FACE_UP {
+                    v.push(ExtItemSlot { raw_slot: 0u16, stack: e.containers[i].slots[0u64] })
+                } else if face == FACE_DOWN {
+                    v.push(ExtItemSlot { raw_slot: 2u16, stack: e.containers[i].slots[2u64] })
+                } else {
+                    v.push(ExtItemSlot { raw_slot: 1u16, stack: e.containers[i].slots[1u64] })
+                }
+                return v
+            }
+            for k in 0u64..e.containers[i].slot_count {
+                v.push(ExtItemSlot { raw_slot: k.to_u16(), stack: e.containers[i].slots[k] })
+            }
+            v
+        })
+        let lim: u64 = std.num.min(tmp.len(), out.len())
+        for i in 0u64..lim { out[i] = tmp[i] }
+        lim.to_u32()
+    }
+    fn has_fluid_handler(pos: Pos3, _face: u8) -> bool {
+        std.sync.Shared.with_mutex<MockEnv, bool>(s, |mut e: MockEnv| -> bool { mock_find_tank(e, pos).is_some() })
+    }
+    fn read_fluid_slots(pos: Pos3, _face: u8, mut out: [FluidSlot]) -> u32 {
+        let got: Option<FluidSlot> = std.sync.Shared.with_mutex<MockEnv, Option<FluidSlot>>(s, |mut e: MockEnv| -> Option<FluidSlot> {
+            let .Some(i) = mock_find_tank(e, pos) else { return .None }
+            .Some(FluidSlot { fluid_hash: e.tanks[i].fluid, amount: e.tanks[i].amount, capacity: e.tanks[i].cap })
+        })
+        if got is .Some(fs) {
+            if out.len() > 0u64 { out[0u64] = fs
+return 1u32 }
+        }
+        0u32
+    }
+    fn energy_info(pos: Pos3, _face: u8) -> (bool, i64, i64, bool, bool, u64) {
+        std.sync.Shared.with_mutex<MockEnv, (bool, i64, i64, bool, bool, u64)>(s, |mut e: MockEnv| -> (bool, i64, i64, bool, bool, u64) {
+            let .Some(i) = mock_find_cell(e, pos) else { return (false, 0i64, 0i64, false, false, 0u64) }
+            let c: MockCell = e.cells[i]
+            (true, c.amount, c.cap, c.can_ext, c.can_ins, energy_res_hash())
+        })
+    }
+    fn redstone_signal_at(pos: Pos3, _face: u8) -> u8 {
+        std.sync.Shared.with_mutex<MockEnv, u8>(s, |mut e: MockEnv| -> u8 { e.rs_in.lookup(pos) ?? 0u8 })
+    }
+    fn redstone_input_at(pos: Pos3) -> u8 {
+        std.sync.Shared.with_mutex<MockEnv, u8>(s, |mut e: MockEnv| -> u8 { e.rs_in.lookup(pos) ?? 0u8 })
+    }
+    fn item_damage(key: ItemKey) -> u32 {
+        std.sync.Shared.with_mutex<MockEnv, u32>(s, |mut e: MockEnv| -> u32 { e.damages.lookup(key) ?? 0u32 })
+    }
+    fn item_has_tag(item_hash: u64, tag_hash: u64) -> bool {
+        std.sync.Shared.with_mutex<MockEnv, bool>(s, |mut e: MockEnv| -> bool {
+            let .Some(v) = e.tags.get_view(item_hash) else { return false }
+            for i in 0u64..v.len() { if v[i] == tag_hash { return true } }
+            false
+        })
+    }
+    fn items_share_tag(a_hash: u64, b_hash: u64) -> (bool, bool) {
+        std.sync.Shared.with_mutex<MockEnv, (bool, bool)>(s, |mut e: MockEnv| -> (bool, bool) {
+            let .Some(va) = e.tags.get_view(a_hash) else { return (false, false) }
+            if va.is_empty() { return (false, false) }
+            let .Some(vb) = e.tags.get_view(b_hash) else { return (false, true) }
+            for i in 0u64..va.len() {
+                for j in 0u64..vb.len() {
+                    if va[i] == vb[j] { return (true, true) }
+                }
+            }
+            (false, true)
+        })
+    }
+}
+
+priv layer MockXnWrite(s: std.sync.Shared<std.sync.Mutex<MockEnv>>): XnWrite {
+    fn item_insert(pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_cont(e, pos) else { return 0i64 }
+            if e.containers[i].reject_hash != 0u64 && e.containers[i].reject_hash == key.hash { return 0i64 }
+            let rem: i64 = amount
+            let is_f: bool = e.containers[i].is_furnace
+            let sc: u64 = e.containers[i].slot_count
+            for k in 0u64..sc {
+                if rem <= 0i64 { break }
+                if is_f && !mock_furnace_can_access(k, face, true) { continue }
+                let cur: ItemStack = e.containers[i].slots[k]
+                if !ItemStack.is_empty(cur) && cur.key == key && cur.count < 64i64 {
+                    let add: i64 = std.num.min(rem, 64i64 - cur.count)
+                    if !simulate { e.containers[i].slots[k] = ItemStack.new(key.hash, key.meta_id, cur.count + add) }
+                    rem -= add
+                }
+            }
+            for k in 0u64..sc {
+                if rem <= 0i64 { break }
+                if is_f && !mock_furnace_can_access(k, face, true) { continue }
+                if ItemStack.is_empty(e.containers[i].slots[k]) {
+                    let add: i64 = std.num.min(rem, 64i64)
+                    if !simulate { e.containers[i].slots[k] = ItemStack.new(key.hash, key.meta_id, add) }
+                    rem -= add
+                }
+            }
+            amount - rem
+        })
+    }
+    fn item_extract(pos: Pos3, face: u8, raw_slot: u16, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_cont(e, pos) else { return 0i64 }
+            let rem: i64 = max_amount
+            let is_f: bool = e.containers[i].is_furnace
+            let sc: u64 = e.containers[i].slot_count
+            for k in 0u64..sc {
+                if rem <= 0i64 { break }
+                if raw_slot != marrow.STORAGE_SLOT_ANY && raw_slot.to_u64() != k { continue }
+                if is_f && !mock_furnace_can_access(k, face, false) { continue }
+                let cur: ItemStack = e.containers[i].slots[k]
+                if !ItemStack.is_empty(cur) && cur.key == key {
+                    let take: i64 = std.num.min(rem, cur.count)
+                    if !simulate { e.containers[i].slots[k] = ItemStack.new(key.hash, key.meta_id, cur.count - take) }
+                    rem -= take
+                }
+            }
+            max_amount - rem
+        })
+    }
+    fn fluid_insert(pos: Pos3, _face: u8, fluid_hash: u64, amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_tank(e, pos) else { return 0i64 }
+            let t: MockTank = e.tanks[i]
+            if t.amount > 0i64 && t.fluid != fluid_hash { return 0i64 }
+            let add: i64 = std.num.min(amount, t.cap - t.amount)
+            if add > 0i64 && !simulate {
+                e.tanks[i].fluid = fluid_hash
+                e.tanks[i].amount = t.amount + add
+            }
+            if add > 0i64 { add } else { 0i64 }
+        })
+    }
+    fn fluid_extract(pos: Pos3, _face: u8, fluid_hash: u64, max_amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_tank(e, pos) else { return 0i64 }
+            let t: MockTank = e.tanks[i]
+            if t.amount <= 0i64 || t.fluid != fluid_hash { return 0i64 }
+            let take: i64 = std.num.min(max_amount, t.amount)
+            if take > 0i64 && !simulate {
+                e.tanks[i].amount = t.amount - take
+                if e.tanks[i].amount == 0i64 { e.tanks[i].fluid = 0u64 }
+            }
+            take
+        })
+    }
+    fn energy_insert(pos: Pos3, _face: u8, _rh: u64, amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_cell(e, pos) else { return 0i64 }
+            let c: MockCell = e.cells[i]
+            if !c.can_ins { return 0i64 }
+            let add: i64 = std.num.min(amount, c.cap - c.amount)
+            if add > 0i64 && !simulate { e.cells[i].amount = c.amount + add }
+            if add > 0i64 { add } else { 0i64 }
+        })
+    }
+    fn energy_extract(pos: Pos3, _face: u8, _rh: u64, max_amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MockEnv, i64>(s, |mut e: MockEnv| -> i64 {
+            let .Some(i) = mock_find_cell(e, pos) else { return 0i64 }
+            let c: MockCell = e.cells[i]
+            if !c.can_ext { return 0i64 }
+            let take: i64 = std.num.min(max_amount, c.amount)
+            if take > 0i64 && !simulate { e.cells[i].amount = c.amount - take }
+            if take > 0i64 { take } else { 0i64 }
+        })
+    }
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], _strong: [u8; 6]) {
+        std.sync.Shared.with_mutex<MockEnv, ()>(s, |mut e: MockEnv| {
+            e.rs_out.insert(pos, weak)
+        })
+    }
+    fn set_block_state_name(pos: Pos3, state_name: str) {
+        let copy: str = state_name.clone()
+        std.sync.Shared.with_mutex<MockEnv, ()>(s, |mut e: MockEnv| {
+            e.written_states.insert(pos, copy.clone())
+        })
+    }
+    fn drop_overflow(_pos: Pos3, stack: ItemStack) {
+        std.sync.Shared.with_mutex<MockEnv, ()>(s, |mut e: MockEnv| {
+            e.dropped.push(stack)
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hot_path_probe(g: BlobGraphCsr, mut ro: RsOutput, mut base: BaseConnSettings, s: ItemConnSettings, k: ItemKey) -> bool {
+    let (_a, _b) = BlobGraphCsr.consumer_span(g, 1u32)
+    let d: i32 = 10i32
+    let _st: i32 = schedule_step(mut d, 5i32)
+    let _rs: bool = check_rs_and_color(mut base, 15u8, 2u32, 0x000Cu16)
+    let _lf: bool = apply_logic_filter(mut ro, true, false)
+    let _op: bool = Operator.eval(.GreaterOrEqual, 10i64, 10i64)
+    let _sk: u16 = cable_msh2_state_key([2u8, 2u8, 2u8, 2u8, 2u8, 2u8])
+    match_item_slots_exact(s, k)
+}
+
+test "content registration counts and MSH2 state_key bounds" {
+    let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut pack)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move pack)
+    assert raw.len() > 1000u64
+    let .Ok { value: view } = content.ContentPackView.open(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert content.ContentPackView.count(view, content.TBL_BLOCK) == BLOCK_COUNT
+    assert content.ContentPackView.count(view, content.TBL_ITEM) == ITEM_COUNT
+    assert content.ContentPackView.count(view, content.TBL_CREATIVE_TAB) == 1u32
+    assert content.ContentPackView.count(view, content.TBL_STATE_PROP) == STATE_PROP_COUNT
+    assert cable_msh2_state_key([2u8, 2u8, 2u8, 2u8, 2u8, 2u8]) == 2730u16
+    assert 2730u16 <= content.MSH2_MAX_STATE_KEY
+    assert block_kind_from_hash(xn_hash("controller")) == .Some(.Controller)
+    assert block_kind_from_hash(xn_hash("netcable_blue")) == .Some(.Cable { kind: .Cable, color: .Blue })
+    assert block_kind_from_hash(xn_hash("advanced_connector_routing")) == .Some(.Cable { kind: .AdvancedConnector, color: .Routing })
+    assert block_kind_from_hash(xn_hash("machine_frame")) == .Some(.MachineFrame)
+    assert is_cable_or_facade_item(xn_hash("facade"))
+    assert !is_cable_or_facade_item(xn_hash("controller"))
+}
+
+test "zero-allocation hot-path budget and all 12 logic filters + impulse" {
+    let g: BlobGraphCsr = BlobGraphCsr.new()
+    let ro: RsOutput = RsOutput.defaults()
+    ro.filter = .Xor
+    ro.impulse = true
+    ro.impulse_duration = 3i32
+    let base: BaseConnSettings = BaseConnSettings.defaults()
+    base.rs_mode = .Pulse
+    base.colors[0u64] = 2u8
+    base.colors[1u64] = 3u8
+    let s: ItemConnSettings = ItemConnSettings.defaults()
+    let k: ItemKey = ItemKey { hash: mc_hash("iron_ingot"), meta_id: 7u32 }
+    s.filters[0u64] = k
+    s.nbt_mode = true
+    assert budget_hot_path_probe(g, mut ro, mut base, s, k)
+    // Impulse stays high for remaining 2 ticks even after input drops, then goes low.
+    assert apply_logic_filter(mut ro, false, false)
+    assert apply_logic_filter(mut ro, false, false)
+    assert !apply_logic_filter(mut ro, false, false)
+
+    // Latch toggles on rising edges only.
+    let la: RsOutput = RsOutput.defaults()
+    la.filter = .Latch
+    assert apply_logic_filter(mut la, true, false)
+    assert apply_logic_filter(mut la, true, false)
+    assert apply_logic_filter(mut la, false, false)
+    assert !apply_logic_filter(mut la, true, false)
+
+    // Counter pulses on Nth rising edge.
+    let ct: RsOutput = RsOutput.defaults()
+    ct.filter = .Counter
+    ct.counting_holder = 2i32
+    assert !apply_logic_filter(mut ct, true, false)
+    assert !apply_logic_filter(mut ct, false, false)
+    assert apply_logic_filter(mut ct, true, false)
+    assert !apply_logic_filter(mut ct, true, false)
+
+    // Timer pulses once every ticks_holder + 1 ticks.
+    let tm: RsOutput = RsOutput.defaults()
+    tm.filter = .Timer
+    tm.ticks_holder = 5i32
+    tm.ticks_current = 0i32
+    for _i in 0u64..5u64 { assert !apply_logic_filter(mut tm, false, false) }
+    assert apply_logic_filter(mut tm, false, false)
+    assert !apply_logic_filter(mut tm, false, false)
+
+    // Boolean truth checks.
+    let b: RsOutput = RsOutput.defaults()
+    b.filter = .Nand
+    assert !apply_logic_filter(mut b, true, true)
+    assert apply_logic_filter(mut b, true, false)
+    b.filter = .Nor
+    assert apply_logic_filter(mut b, false, false)
+    assert !apply_logic_filter(mut b, false, true)
+    b.filter = .Xnor
+    assert apply_logic_filter(mut b, true, true)
+    assert !apply_logic_filter(mut b, true, false)
+    b.filter = .Static
+    assert apply_logic_filter(mut b, false, false)
+}
+
+test "4 cable colors + routing stay isolated, 2-controller error, and connector upgrade preserves ConsumerId" {
+    let w: XNetWorld = XNetWorld.new()
+    let cols: [CableColor; 5] = [.Blue, .Red, .Yellow, .Green, .Routing]
+    for i in 0u64..5u64 {
+        let _ = place_cable(mut w, pos3(0i32, i.to_i32(), 64i32, 0i32), .Cable, cols[i], 0u32)
+        let _ = place_cable(mut w, pos3(0i32, i.to_i32(), 64i32, 1i32), .Connector, cols[i], 0u32)
+    }
+    rebuild_topology(mut w)
+    assert w.graph.blob_ids.len() == 5u64
+    let (issues, _msg) = check_network_report(mut w)
+    assert issues == 0u32
+
+    // Two controllers on the blue blob -> both enter error state; removing one clears error.
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 2i32), FACE_NORTH)
+    let _ = place_controller(mut w, pos3(0i32, -1i32, 64i32, 1i32), FACE_EAST)
+    rebuild_topology(mut w)
+    assert w.controllers[0u64].error && w.controllers[1u64].error
+    let _ = remove_controller(mut w, pos3(0i32, -1i32, 64i32, 1i32))
+    rebuild_topology(mut w)
+    assert !w.controllers[0u64].error
+
+    // Upgrade blue connector in place: preserves ConsumerId, name, energy, mimic.
+    let cp: Pos3 = pos3(0i32, 0i32, 64i32, 1i32)
+    let ki: u64 = (w.cable_by_pos.lookup(cp) ?? 0u32).to_u64()
+    let cid_before: u32 = w.cables[ki].consumer_id
+    w.cables[ki].name = "Smelter"
+    w.cables[ki].energy = 1234i64
+    w.cables[ki].mimic_state = "minecraft:grass_block[snowy=false]"
+    assert upgrade_connector_in_place(mut w, cp) == 2u8
+    assert upgrade_connector_in_place(mut w, cp) == 1u8
+    assert w.cables[ki].consumer_id == cid_before
+    assert w.cables[ki].name == "Smelter"
+    assert w.cables[ki].energy == 1234i64
+    assert w.cables[ki].mimic_state == "minecraft:grass_block[snowy=false]"
+}
+
+test "single-face Advanced Connector furnace smelting + priority + round-robin #654 + MCP1 meta + tags + logic gate" {
+    let env: MockEnv = MockEnv.new()
+    let p_in: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let p_fn: Pos3 = pos3(0i32, 2i32, 64i32, 0i32)
+    let p_o1: Pos3 = pos3(0i32, 3i32, 64i32, 0i32)
+    let p_o2: Pos3 = pos3(0i32, 4i32, 64i32, 0i32)
+    let p_rej: Pos3 = pos3(0i32, 5i32, 64i32, 0i32)
+    mock_add_chest(mut env, p_in, 9u64)
+    mock_add_furnace(mut env, p_fn)
+    mock_add_chest(mut env, p_o1, 9u64)
+    mock_add_chest(mut env, p_o2, 9u64)
+    mock_add_chest(mut env, p_rej, 9u64)
+    env.containers[4u64].reject_hash = mc_hash("diamond")
+
+    let ore: u64 = mc_hash("raw_iron")
+    let coal: u64 = mc_hash("coal")
+    let ingot: u64 = mc_hash("iron_ingot")
+    let dia: u64 = mc_hash("diamond")
+    let sword: u64 = mc_hash("diamond_sword")
+    mock_set_slot(mut env, p_in, 0u64, ItemStack.new(ore, 0u32, 8i64))
+    mock_set_slot(mut env, p_in, 1u64, ItemStack.new(coal, 0u32, 4i64))
+    mock_set_slot(mut env, p_in, 2u64, ItemStack.new(dia, 0u32, 4i64))
+    mock_set_slot(mut env, p_in, 3u64, ItemStack.new(sword, 0x8000_0042u32, 1i64))
+    mock_set_slot(mut env, p_fn, 2u64, ItemStack.new(ingot, 0u32, 5i64))
+
+    let w: XNetWorld = XNetWorld.new()
+    XNetConfig.set_zero_fe_mode(mut w.config)
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 1i32), FACE_SOUTH)
+    let c_in: u32 = place_cable(mut w, pos3(0i32, 1i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_fn: u32 = place_cable(mut w, pos3(0i32, 2i32, 64i32, 1i32), .AdvancedConnector, .Blue, 0u32) ?? 0u32
+    let c_o1: u32 = place_cable(mut w, pos3(0i32, 3i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_o2: u32 = place_cable(mut w, pos3(0i32, 4i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_rj: u32 = place_cable(mut w, pos3(0i32, 5i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    rebuild_topology(mut w)
+
+    // Ch 0: ore -> furnace UP (via single south-side Advanced Connector!).
+    w.controllers[0u64].channels[0u64] = ChannelInfo.new_of(.Item)
+    let e_in: ItemConnSettings = ItemConnSettings.defaults()
+    e_in.mode = .Ext
+    e_in.stack_mode = .Stack
+    e_in.filters[0u64] = ItemKey { hash: ore, meta_id: 0u32 }
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_in, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: e_in } })
+    let b_up: BaseConnSettings = BaseConnSettings.defaults()
+    b_up.facing_override = FACE_UP
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_fn, side: FACE_NORTH, base: b_up, kind: .Item { s: ItemConnSettings.defaults() } })
+
+    // Ch 1: coal -> furnace SOUTH (fuel slot 1), keep max 2.
+    w.controllers[0u64].channels[1u64] = ChannelInfo.new_of(.Item)
+    let e_c: ItemConnSettings = ItemConnSettings.defaults()
+    e_c.mode = .Ext
+    e_c.stack_mode = .Stack
+    e_c.filters[0u64] = ItemKey { hash: coal, meta_id: 0u32 }
+    let _ = upsert_channel_conn(mut w, 0u64, 1u64, ConnEntry { consumer_id: c_in, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: e_c } })
+    let i_c: ItemConnSettings = ItemConnSettings.defaults()
+    i_c.count = 2i32
+    let _ = upsert_channel_conn(mut w, 0u64, 1u64, ConnEntry { consumer_id: c_fn, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: i_c } })
+
+    // Ch 2: extract ingot from furnace DOWN (speed 5t!) -> o1 (priority 10) + enchanted sword with exact meta_id!
+    w.controllers[0u64].channels[2u64] = ChannelInfo.new_of(.Item)
+    let b_dn: BaseConnSettings = BaseConnSettings.defaults()
+    b_dn.facing_override = FACE_DOWN
+    let e_fn: ItemConnSettings = ItemConnSettings.defaults()
+    e_fn.mode = .Ext
+    e_fn.stack_mode = .Stack
+    e_fn.speed = 1u8
+    let _ = upsert_channel_conn(mut w, 0u64, 2u64, ConnEntry { consumer_id: c_fn, side: FACE_NORTH, base: b_dn, kind: .Item { s: e_fn } })
+    let e_sw: ItemConnSettings = ItemConnSettings.defaults()
+    e_sw.mode = .Ext
+    e_sw.filters[0u64] = ItemKey { hash: sword, meta_id: 0x8000_0042u32 }
+    e_sw.nbt_mode = true
+    let _ = upsert_channel_conn(mut w, 0u64, 2u64, ConnEntry { consumer_id: c_in, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: e_sw } })
+    let i_o1: ItemConnSettings = ItemConnSettings.defaults()
+    i_o1.priority = 10i32
+    let _ = upsert_channel_conn(mut w, 0u64, 2u64, ConnEntry { consumer_id: c_o1, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: i_o1 } })
+    let _ = upsert_channel_conn(mut w, 0u64, 2u64, ConnEntry { consumer_id: c_o2, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+
+    // Ch 3: Round-robin single diamonds across [rej, o1, o2] -> must split evenly 2 and 2 despite rej!
+    let ch3: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch3.mode = .RoundRobin
+    w.controllers[0u64].channels[3u64] = move ch3
+    let e_d: ItemConnSettings = ItemConnSettings.defaults()
+    e_d.mode = .Ext
+    e_d.stack_mode = .Single
+    e_d.filters[0u64] = ItemKey { hash: dia, meta_id: 0u32 }
+    let _ = upsert_channel_conn(mut w, 0u64, 3u64, ConnEntry { consumer_id: c_in, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: e_d } })
+    let _ = upsert_channel_conn(mut w, 0u64, 3u64, ConnEntry { consumer_id: c_rj, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+    let _ = upsert_channel_conn(mut w, 0u64, 3u64, ConnEntry { consumer_id: c_o1, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+    let _ = upsert_channel_conn(mut w, 0u64, 3u64, ConnEntry { consumer_id: c_o2, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+
+    let before: i64 = mock_total_items(env, w)
+    let sh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move env))
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for _t in 0u64..60u64 { tick_world(mut w) }
+    }
+    let env2: MockEnv = std.sync.Shared.with_mutex<MockEnv, MockEnv>(sh, |mut e: MockEnv| -> MockEnv { std.mem.replace<MockEnv>(mut e, MockEnv.new()) })
+    std.sync.Shared.release_mutex<MockEnv>(move sh)
+    assert mock_total_items(env2, w) == before
+    assert env2.dropped.is_empty()
+    assert env2.containers[1u64].slots[0u64] == ItemStack.new(ore, 0u32, 8i64)
+    assert env2.containers[1u64].slots[1u64] == ItemStack.new(coal, 0u32, 2i64)
+    assert ItemStack.is_empty(env2.containers[1u64].slots[2u64])
+    assert mock_count_item(env2, p_in, coal) == 2i64
+    assert mock_count_item(env2, p_o1, ingot) == 5i64
+    assert mock_count_item(env2, p_o1, dia) == 2i64
+    assert mock_count_item(env2, p_o2, dia) == 2i64
+    // Verify enchanted sword kept exact meta_id 0x8000_0042!
+    let found_sw: bool = false
+    for s in 0u64..9u64 {
+        if env2.containers[2u64].slots[s] == ItemStack.new(sword, 0x8000_0042u32, 1i64) { found_sw = true }
+    }
+    assert found_sw
+}
+
+test "cross-dimension wireless routing with Antenna Dish, public/private scoping, and maxPublishedChannels error" {
+    let env: MockEnv = MockEnv.new()
+    let p_src: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let p_dst: Pos3 = pos3(-1i32, 1000i32, 64i32, 0i32)
+    mock_add_chest(mut env, p_src, 9u64)
+    mock_add_chest(mut env, p_dst, 9u64)
+    mock_set_slot(mut env, p_src, 0u64, ItemStack.new(mc_hash("emerald"), 0u32, 16i64))
+    // Antenna dishes above both wireless routers (overworld dim 0 and nether dim -1).
+    env.blocks.insert(pos3(0i32, 4i32, 65i32, 1i32), "xnet:antenna_base")
+    env.blocks.insert(pos3(0i32, 4i32, 66i32, 1i32), "xnet:antenna_dish[facing=north]")
+    env.blocks.insert(pos3(-1i32, 1003i32, 65i32, 1i32), "xnet:antenna_base")
+    env.blocks.insert(pos3(-1i32, 1003i32, 66i32, 1i32), "xnet:antenna_dish[facing=north]")
+
+    let alice: Uuid128 = Uuid128 { hi: 1u64, lo: 1u64 }
+    let bob: Uuid128 = Uuid128 { hi: 2u64, lo: 2u64 }
+    let w: XNetWorld = XNetWorld.new()
+    XNetConfig.set_zero_fe_mode(mut w.config)
+
+    // Overworld (Alice): ctrl(0) - conn(1) - router(2) - rconn(3) - wr(4)
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 1i32), FACE_SOUTH)
+    let c_s: u32 = place_cable(mut w, pos3(0i32, 1i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let _ = place_router(mut w, pos3(0i32, 2i32, 64i32, 1i32), FACE_SOUTH, alice)
+    let _ = place_cable(mut w, pos3(0i32, 3i32, 64i32, 1i32), .Connector, .Routing, 0u32)
+    let _ = place_wireless_router(mut w, pos3(0i32, 4i32, 64i32, 1i32), FACE_SOUTH, alice)
+
+    // Nether (Bob, private initially!): ctrl(999) - conn(1000) - router(1001) - rconn(1002) - wr(1003)
+    let _ = place_controller(mut w, pos3(-1i32, 999i32, 64i32, 1i32), FACE_SOUTH)
+    let c_d: u32 = place_cable(mut w, pos3(-1i32, 1000i32, 64i32, 1i32), .Connector, .Green, 0u32) ?? 0u32
+    let _ = place_router(mut w, pos3(-1i32, 1001i32, 64i32, 1i32), FACE_SOUTH, bob)
+    let _ = place_cable(mut w, pos3(-1i32, 1002i32, 64i32, 1i32), .Connector, .Routing, 0u32)
+    let _ = place_wireless_router(mut w, pos3(-1i32, 1003i32, 64i32, 1i32), FACE_SOUTH, bob)
+    rebuild_topology(mut w)
+
+    let ch_a: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_a.name = "out"
+    w.controllers[0u64].channels[0u64] = move ch_a
+    let es: ItemConnSettings = ItemConnSettings.defaults()
+    es.mode = .Ext
+    es.stack_mode = .Stack
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_s, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: es } })
+
+    let ch_b: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch_b.name = "in"
+    w.controllers[1u64].channels[0u64] = move ch_b
+    let _ = upsert_channel_conn(mut w, 1u64, 0u64, ConnEntry { consumer_id: c_d, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+
+    assert update_router_publish_name(mut w, pos3(0i32, 2i32, 64i32, 1i32), pos3(0i32, 0i32, 64i32, 1i32), 0u8, "gems")
+    assert update_router_publish_name(mut w, pos3(-1i32, 1001i32, 64i32, 1i32), pos3(-1i32, 999i32, 64i32, 1i32), 0u8, "gems")
+
+    let sh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move env))
+    // Private mismatch (Alice vs Bob) must NOT transfer!
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for _t in 0u64..25u64 { tick_world(mut w) }
+    }
+    let got_priv: i64 = std.sync.Shared.with_mutex<MockEnv, i64>(sh, |mut e: MockEnv| -> i64 { mock_count_item(e, p_dst, 0u64) })
+    assert got_priv == 0i64
+
+    // Make Bob's wireless router public -> cross-dimension transfer succeeds!
+    w.wireless_routers[1u64].public_access = true
+    w.wireless_routers[1u64].counter = 1i32
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for _t in 0u64..25u64 { tick_world(mut w) }
+    }
+    let got_pub: i64 = std.sync.Shared.with_mutex<MockEnv, i64>(sh, |mut e: MockEnv| -> i64 { mock_count_item(e, p_dst, mc_hash("emerald")) })
+    assert got_pub == 16i64
+
+    // maxPublishedChannels = 1 -> adding 2nd name triggers router error!
+    w.config.max_published_channels = 1i64
+    assert update_router_publish_name(mut w, pos3(0i32, 2i32, 64i32, 1i32), pos3(0i32, 0i32, 64i32, 1i32), 1u8, "extra")
+    assert w.routers[0u64].error
+    std.sync.Shared.release_mutex<MockEnv>(move sh)
+}
+
+test "1000-step randomized item/fluid/energy/logic/router conservation fuzz" {
+    let env: MockEnv = MockEnv.new()
+    let water: u64 = mc_hash("water")
+    let lava: u64 = mc_hash("lava")
+    let items: [u64; 3] = [mc_hash("iron_ingot"), mc_hash("gold_ingot"), mc_hash("diamond")]
+
+    // 4 chests (2 on blue, 2 on red bridged by a Router), 4 fluid tanks, 4 energy cells.
+    let cp: [Pos3; 4] = [pos3(0i32, 1i32, 64i32, 0i32), pos3(0i32, 2i32, 64i32, 0i32), pos3(0i32, 4i32, 64i32, 0i32), pos3(0i32, 5i32, 64i32, 0i32)]
+    let tp: [Pos3; 4] = [pos3(0i32, 1i32, 64i32, 2i32), pos3(0i32, 2i32, 64i32, 2i32), pos3(0i32, 4i32, 64i32, 2i32), pos3(0i32, 5i32, 64i32, 2i32)]
+    let ep: [Pos3; 4] = [pos3(0i32, 1i32, 65i32, 1i32), pos3(0i32, 2i32, 65i32, 1i32), pos3(0i32, 4i32, 65i32, 1i32), pos3(0i32, 5i32, 65i32, 1i32)]
+    for i in 0u64..4u64 {
+        mock_add_chest(mut env, cp[i], 3u64)
+        mock_set_slot(mut env, cp[i], 0u64, ItemStack.new(items[i % 3u64], (i % 2u64).to_u32(), 30i64))
+        env.blocks.insert(tp[i], "mock:tank")
+        env.tanks.push(MockTank { pos: tp[i], fluid: if (i % 2u64) == 0u64 { water } else { lava }, amount: 2500i64, cap: 8000i64 })
+        env.blocks.insert(ep[i], "mock:cell")
+        env.cells.push(MockCell { pos: ep[i], amount: 15_000i64, cap: 40_000i64, can_ext: true, can_ins: true })
+    }
+
+    let w: XNetWorld = XNetWorld.new()
+    XNetConfig.set_zero_fe_mode(mut w.config)
+    // Blue: ctrl(0) - c1(1) - c2(2) - router(3) - c3(4) - c4(5) - ctrl(6) :Red
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 1i32), FACE_SOUTH)
+    let _ = place_controller(mut w, pos3(0i32, 6i32, 64i32, 1i32), FACE_SOUTH)
+    let _ = place_router(mut w, pos3(0i32, 3i32, 64i32, 1i32), FACE_SOUTH, Uuid128.zero())
+    let cids: [u32; 4] = [
+        place_cable(mut w, pos3(0i32, 1i32, 64i32, 1i32), .AdvancedConnector, .Blue, 0u32) ?? 0u32,
+        place_cable(mut w, pos3(0i32, 2i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32,
+        place_cable(mut w, pos3(0i32, 4i32, 64i32, 1i32), .AdvancedConnector, .Red, 0u32) ?? 0u32,
+        place_cable(mut w, pos3(0i32, 5i32, 64i32, 1i32), .Connector, .Red, 0u32) ?? 0u32,
+    ]
+    rebuild_topology(mut w)
+
+    for ci in 0u64..2u64 {
+        let ch_i: ChannelInfo = ChannelInfo.new_of(.Item)
+ch_i.name = "it"
+        let ch_f: ChannelInfo = ChannelInfo.new_of(.Fluid)
+ch_f.name = "fl"
+        let ch_e: ChannelInfo = ChannelInfo.new_of(.Energy)
+ch_e.name = "en"
+        let ch_l: ChannelInfo = ChannelInfo.new_of(.Logic)
+ch_l.name = "lg"
+        w.controllers[ci].channels[0u64] = move ch_i
+        w.controllers[ci].channels[1u64] = move ch_f
+        w.controllers[ci].channels[2u64] = move ch_e
+        w.controllers[ci].channels[3u64] = move ch_l
+        let cpos: Pos3 = w.controllers[ci].pos
+        let _ = update_router_publish_name(mut w, pos3(0i32, 3i32, 64i32, 1i32), cpos, 0u8, "it")
+        let _ = update_router_publish_name(mut w, pos3(0i32, 3i32, 64i32, 1i32), cpos, 1u8, "fl")
+        let _ = update_router_publish_name(mut w, pos3(0i32, 3i32, 64i32, 1i32), cpos, 2u8, "en")
+        let _ = update_router_publish_name(mut w, pos3(0i32, 3i32, 64i32, 1i32), cpos, 3u8, "lg")
+    }
+    for i in 0u64..4u64 {
+        let ci: u64 = i / 2u64
+        let is_e: bool = (i % 2u64) == 0u64
+        let its: ItemConnSettings = ItemConnSettings.defaults()
+        its.mode = if is_e { .Ext } else { .Ins }
+        its.stack_mode = .Count
+        its.extract_amount = 7i32
+        let _ = upsert_channel_conn(mut w, ci, 0u64, ConnEntry { consumer_id: cids[i], side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: its } })
+        let fls: FluidConnSettings = FluidConnSettings.defaults()
+        fls.mode = if is_e { .Ext } else { .Ins }
+        fls.rate = 333i32
+        let _ = upsert_channel_conn(mut w, ci, 1u64, ConnEntry { consumer_id: cids[i], side: FACE_SOUTH, base: BaseConnSettings.defaults(), kind: .Fluid { s: fls } })
+        let ens: EnergyConnSettings = EnergyConnSettings.defaults()
+        ens.mode = if is_e { .Ext } else { .Ins }
+        ens.rate = 777i32
+        let _ = upsert_channel_conn(mut w, ci, 2u64, ConnEntry { consumer_id: cids[i], side: FACE_UP, base: BaseConnSettings.defaults(), kind: .Energy { s: ens } })
+    }
+
+    let init_items: i64 = mock_total_items(env, w)
+    let init_fluid: i64 = mock_total_fluid(env)
+    let init_energy: i64 = mock_total_energy(env, w)
+    let sh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move env))
+    let seed: u64 = 0xDEAD_BEEF_CAFE_2026u64
+
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for step in 0u64..1000u64 {
+            let r: u64 = rng_next(mut seed)
+            // Randomly flip modes, priorities, round-robin, and rates every 5 steps.
+            if (step % 5u64) == 0u64 {
+                let ci: u64 = r % 2u64
+                let ei: u64 = (r >> 3u64) % 2u64
+                let ch: u64 = (r >> 6u64) % 3u64
+                let flip_mode: InsExtMode = if ((r >> 9u64) & 1u64) == 0u64 { .Ins } else { .Ext }
+                let pri: i32 = ((r >> 12u64) % 20u64).to_i32() - 10i32
+                w.controllers[ci].channels[ch].mode = if ((r >> 16u64) & 1u64) == 0u64 { .Priority } else { .RoundRobin }
+                let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+                match e.kind {
+                    .Item { s: s0 } => {
+                        let s: ItemConnSettings = s0
+                        s.mode = flip_mode
+                        s.priority = pri
+                        s.extract_mode = ExtractMode.from_u8(((r >> 20u64) % 3u64).to_u8()) ?? .First
+                        s.stack_mode = StackMode.from_u8(((r >> 22u64) % 3u64).to_u8()) ?? .Single
+                        s.extract_amount = (((r >> 24u64) % 64u64) + 1u64).to_i32()
+                        e.kind = .Item { s: s }
+                    },
+                    .Fluid { s: s0 } => {
+                        let s: FluidConnSettings = s0
+                        s.mode = flip_mode
+                        s.priority = pri
+                        s.rate = (((r >> 20u64) % 1000u64) + 1u64).to_i32()
+                        e.kind = .Fluid { s: s }
+                    },
+                    .Energy { s: s0 } => {
+                        let s: EnergyConnSettings = s0
+                        s.mode = flip_mode
+                        s.priority = pri
+                        s.rate = (((r >> 20u64) % 2000u64) + 1u64).to_i32()
+                        e.kind = .Energy { s: s }
+                    },
+                    .Logic { .. } => {},
+                }
+                w.controllers[ci].channels[ch].connectors[ei] = e
+            }
+            tick_world(mut w)
+            if (step % 25u64) == 0u64 {
+                let (ti, tf, te) = std.sync.Shared.with_mutex<MockEnv, (i64, i64, i64)>(sh, |mut e: MockEnv| -> (i64, i64, i64) {
+                    (mock_total_items(e, w), mock_total_fluid(e), mock_total_energy(e, w))
+                })
+                assert ti == init_items
+                assert tf == init_fluid
+                assert te == init_energy
+            }
+        }
+    }
+    let env_end: MockEnv = std.sync.Shared.with_mutex<MockEnv, MockEnv>(sh, |mut e: MockEnv| -> MockEnv { std.mem.replace<MockEnv>(mut e, MockEnv.new()) })
+    std.sync.Shared.release_mutex<MockEnv>(move sh)
+    assert mock_total_items(env_end, w) == init_items
+    assert mock_total_fluid(env_end) == init_fluid
+    assert mock_total_energy(env_end, w) == init_energy
+    assert env_end.dropped.is_empty()
+}
+
+test "save/load XNSV v1 round-trip, corrupt/truncated rejection, and JSON copy/paste" {
+    let w: XNetWorld = XNetWorld.new()
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 0i32), FACE_EAST)
+    let cid: u32 = place_cable(mut w, pos3(0i32, 1i32, 64i32, 0i32), .AdvancedConnector, .Yellow, 0u32) ?? 0u32
+    let cid2: u32 = place_cable(mut w, pos3(0i32, 2i32, 64i32, 0i32), .Connector, .Yellow, 0u32) ?? 0u32
+    w.cables[0u64].name = "Main"
+    w.cables[0u64].mimic_state = "minecraft:grass_block[snowy=false]"
+    w.controllers[0u64].energy = 42_000i64
+    w.controllers[0u64].channels[0u64] = ChannelInfo.new_of(.Item)
+    w.controllers[0u64].channels[0u64].name = "Ores"
+    let s: ItemConnSettings = ItemConnSettings.defaults()
+    s.mode = .Ext
+    s.speed = 1u8 // requires advanced!
+    s.filters[0u64] = ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0u32 }
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: cid, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: s } })
+    let _ = place_router(mut w, pos3(0i32, 1i32, 64i32, 1i32), FACE_NORTH, Uuid128 { hi: 9u64, lo: 8u64 })
+    let _ = update_router_publish_name(mut w, pos3(0i32, 1i32, 64i32, 1i32), pos3(0i32, 0i32, 64i32, 0i32), 0u8, "pub_ores")
+    let fm: FilterModuleData = FilterModuleData.empty()
+    fm.blacklist = true
+    fm.tags.push("c:ingots/iron")
+    let fmid: u32 = intern_filter_module(mut w.components, fm)
+    assert fmid >= component.BLOOD_META_ID_MIN
+    w.controllers[0u64].filter_slots[0u64] = ItemStack.new(xn_hash(ITM_FILTER_MODULE), fmid, 1i64)
+    rebuild_topology(mut w)
+
+    // JSON copy of advanced speed=1 connector refuses paste onto normal connector!
+    let sp1: SidedPos = SidedPos { pos: pos3(0i32, 1i32, 64i32, -1i32), side: FACE_SOUTH }
+    let sp2: SidedPos = SidedPos { pos: pos3(0i32, 2i32, 64i32, -1i32), side: FACE_SOUTH }
+    let .Some(js) = encode_connector_json(w, 0u64, 0u64, sp1) else { assert false
+return }
+    assert paste_connector_json(mut w, 0u64, 0u64, sp2, js) == "Advanced connector is needed!"
+    assert paste_connector_json(mut w, 0u64, 0u64, sp2, "{bad json") == "Error pasting clipboard data!"
+    assert upgrade_connector_in_place(mut w, pos3(0i32, 2i32, 64i32, 0i32)) == 2u8
+    assert paste_connector_json(mut w, 0u64, 0u64, sp2, js) == ""
+    assert ChannelInfo.find_conn(w.controllers[0u64].channels[0u64], cid2, FACE_NORTH).is_some()
+
+    // Save/load round-trip.
+    let raw: Vec<u8> = encode_world_save(w)
+    let w2: XNetWorld = XNetWorld.new()
+    assert decode_world_save(raw.view_of(), mut w2).is_ok()
+    assert w2.controllers[0u64].energy == 42_000i64
+    assert w2.controllers[0u64].channels[0u64].name == "Ores"
+    assert w2.cables[0u64].mimic_state == "minecraft:grass_block[snowy=false]"
+    assert lookup_filter_module_local(w2.components, fmid).blacklist
+    assert RouterNode.published_name(w2.routers[0u64], pos3(0i32, 0i32, 64i32, 0i32), 0u8) == "pub_ores"
+
+    // Truncated & bit-flipped blobs fail closed without corrupting w2.
+    assert decode_world_save(raw.view_of()[0u64..raw.len() - 1u64], mut w2).is_err()
+    let bad: Vec<u8> = encode_world_save(w)
+    bad[10u64] = bad[10u64] ^ 0xFFu8
+    assert decode_world_save(bad.view_of(), mut w2) is .Err(.BadChecksum)
+    assert w2.controllers[0u64].energy == 42_000i64
+}
+
+test "protocol C2S/S2C round-trip, malformed rejection, rate limit, and inventory click conservation" {
+    let p: C2sPacket = C2sPacket {
+        screen_id: SCREEN_CONTROLLER,
+        screen_rev: 7u32,
+        body: .UpdateChannel { channel: 2u8, enabled: true, mode: .RoundRobin, name: "Items" },
+    }
+    let raw: Vec<u8> = encode_c2s(p)
+    assert decode_c2s(raw.view_of()).is_some()
+    assert decode_c2s(raw.view_of()[0u64..raw.len() - 1u64]).is_none()
+    let bad: Vec<u8> = encode_c2s(p)
+    bad[0u64] = 0u8
+    assert decode_c2s(bad.view_of()).is_none()
+    let bad_ch: Vec<u8> = encode_c2s(p)
+    bad_ch[12u64] = 9u8
+    assert decode_c2s(bad_ch.view_of()).is_none()
+
+    let s2c: Vec<u8> = encode_s2c(.MimicSet { pos: pos3(0i32, 1i32, 2i32, 3i32), state_name: "minecraft:stone" })
+    assert decode_s2c(s2c.view_of()).is_some()
+    assert decode_s2c(s2c.view_of()[0u64..s2c.len() - 1u64]).is_none()
+
+    let rb: RateBucket = RateBucket { tick: 1u64, count: 0u32 }
+    for _i in 0u32..RATE_MAX_PER_TICK { assert rate_allow(mut rb, 1u64) }
+    assert !rate_allow(mut rb, 1u64)
+    assert rate_allow(mut rb, 2u64)
+
+    // 500 randomized inventory + filter-slot clicks with locked_slot = 0 preserve exact item total!
+    let cat: ItemCatalog = ItemCatalog.new()
+    let inv: PlayerInv = PlayerInv.empty()
+    let fm_h: u64 = xn_hash(ITM_FILTER_MODULE)
+    inv.slots[0u64] = ItemStack.new(fm_h, 0x8000_0001u32, 1i64)
+    inv.slots[1u64] = ItemStack.new(fm_h, 0x8000_0002u32, 1i64)
+    inv.slots[2u64] = ItemStack.new(mc_hash("stone"), 0u32, 50i64)
+    inv.slots[10u64] = ItemStack.new(mc_hash("stone"), 0u32, 40i64)
+    let fslots: [ItemStack; 4] = [ItemStack.empty(); 4]
+    let dropped_tot: i64 = 0i64
+    let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+    for _i in 0u64..500u64 {
+        let r: u64 = rng_next(mut seed)
+        let kind: u8 = (r % 8u64).to_u8() // 0..7 (exclude creative clone)
+        let arg: u8 = if kind == 5u8 { ((r >> 4u64) % 9u64).to_u8() } else if kind == 6u8 { ((r >> 4u64) % 2u64).to_u8() } else { 0u8 }
+        let clk: WireSlotClick = WireSlotClick { kind: kind, arg: arg }
+        let sl: u16 = ((r >> 8u64) % 16u64).to_u16()
+        let (dr, _chg) = apply_player_slot_click(mut inv, cat, sl, clk, 0u16, false, mut fslots, true)
+        dropped_tot += dr.count
+        // Locked slot 0 must NEVER move!
+        assert inv.slots[0u64] == ItemStack.new(fm_h, 0x8000_0001u32, 1i64)
+    }
+    let tot: i64 = dropped_tot + inv.carried.count
+    for i in 0u64..36u64 { tot += inv.slots[i].count }
+    for i in 0u64..4u64 { tot += fslots[i].count }
+    assert tot == 92i64
+}
+
+test "SimHost lifecycle, config reload, command perm_level, and no ghost screen on world load" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(s) } {
+        on_init()
+        assert marrow.Save.cfg_get(CFG_ACTIVE_SCREEN, "x") == "0"
+        marrow.Save.cfg_set("xnet.controllerChannelRFT", "0")
+        marrow.Save.cfg_set("xnet.controllerOperationRFT", "0")
+        on_config_reload()
+        // Non-op cannot run /xnet rebuild.
+        let w: XNetWorld = XNetWorld.new()
+        let denied: CmdOutcome = execute_xnet_command(mut w, marrow.CommandEvent { sender_id: 1u32, text: "/xnet rebuild", perm_level: 0u8 })
+        assert denied.handled && !denied.resync_world
+        let ok_cmd: CmdOutcome = execute_xnet_command(mut w, marrow.CommandEvent { sender_id: 1u32, text: "/xnet rebuild", perm_level: 2u8 })
+        assert ok_cmd.handled && ok_cmd.resync_world
+        let cfg_cmd: CmdOutcome = execute_xnet_command(mut w, marrow.CommandEvent { sender_id: 1u32, text: "/xnet config", perm_level: 0u8 })
+        assert cfg_cmd.handled && cfg_cmd.open_config
+        // World load clears active screen.
+        marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "${SCREEN_CONTROLLER}")
+        assert on_world_load()
+        assert marrow.Save.cfg_get(CFG_ACTIVE_SCREEN, "x") == "0"
+        assert on_world_save()
+        let _st: u64 = on_server_tick()
+        let _ct: bool = on_client_tick()
+        on_input()
+        let _hd: bool = on_hud_2d()
+        let _nc: u32 = on_net_c2s()
+        let _ns: bool = on_net_s2c()
+        let _bp: bool = on_block_place()
+        let _bb: bool = on_block_break()
+        let _bi: bool = on_block_interact()
+        let _ia: u16 = on_item_action()
+        let _cl: bool = on_chunk_load()
+        let _cu: bool = on_chunk_unload()
+        let _wr: u32 = on_world_render_instanced()
+        let _ce: bool = on_command_exec()
+        on_player_join()
+        on_player_leave()
+        on_item_tooltip()
+        on_screen_lifecycle()
+        on_port_io()
+        on_block_event()
+        on_client_block_break(marrow.ClientBlockBreakEvent {
+            dim: 0i32, x: 0i32, y: 64i32, z: 0i32, block_state_id: 0u32,
+            block_hash: 0u64, item_hash: 0u64, sneaking: false, creative: false,
+        })
+        on_shutdown()
+    }
+    std.sync.Shared.release_mutex<marrow.SimState>(move s)
+}
+
+
+test "logic sensors (item/fluid/energy/rs), unloaded color retention, RSMode.Pulse, and color-gated item transfer" {
+    let env: MockEnv = MockEnv.new()
+    let p_src: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let p_dst: Pos3 = pos3(0i32, 2i32, 64i32, 0i32)
+    let p_prx: Pos3 = pos3(0i32, 3i32, 64i32, 0i32)
+    let p_lev: Pos3 = pos3(0i32, 4i32, 64i32, 0i32)
+    mock_add_chest(mut env, p_src, 9u64)
+    mock_add_chest(mut env, p_dst, 9u64)
+    env.blocks.insert(p_prx, "xnet:redstone_proxy_upd")
+    env.blocks.insert(p_lev, "minecraft:lever[powered=false]")
+    mock_set_slot(mut env, p_src, 0u64, ItemStack.new(mc_hash("gold_ingot"), 0u32, 10i64))
+    env.rs_in.insert(p_lev, 0u8)
+
+    let w: XNetWorld = XNetWorld.new()
+    XNetConfig.set_zero_fe_mode(mut w.config)
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 1i32), FACE_SOUTH)
+    let c_src: u32 = place_cable(mut w, pos3(0i32, 1i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_dst: u32 = place_cable(mut w, pos3(0i32, 2i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_prx: u32 = place_cable(mut w, pos3(0i32, 3i32, 64i32, 1i32), .AdvancedConnector, .Blue, 0u32) ?? 0u32
+    let c_lev: u32 = place_cable(mut w, pos3(0i32, 4i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    rebuild_topology(mut w)
+
+    // Ch 0: Logic - sensor on lever (RS >= 1 -> RED=2), sensor on src (Item >= 5 -> GREEN=3),
+    // output on proxy (AND(RED, GREEN) -> RS 12).
+    w.controllers[0u64].channels[0u64] = ChannelInfo.new_of(.Logic)
+    let ls_lev: LogicConnSettings = LogicConnSettings.defaults()
+    ls_lev.sensors[0u64] = RsSensor { mode: .Rs, op: .GreaterOrEqual, amount: 1i32, output_color: 2u8, filter: ItemKey.empty() }
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_lev, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Logic { s: ls_lev } })
+
+    let ls_src: LogicConnSettings = LogicConnSettings.defaults()
+    ls_src.sensors[0u64] = RsSensor { mode: .Item, op: .GreaterOrEqual, amount: 5i32, output_color: 3u8, filter: ItemKey.empty() }
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_src, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Logic { s: ls_src } })
+
+    let ls_out: LogicConnSettings = LogicConnSettings.defaults()
+    ls_out.mode = .Output
+    ls_out.output.filter = .And
+    ls_out.output.in1 = 2u8
+    ls_out.output.in2 = 3u8
+    ls_out.output.redstone_out = 12u8
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_prx, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Logic { s: ls_out } })
+
+    // Ch 1: Item transfer gated on RED (2) AND GREEN (3).
+    w.controllers[0u64].channels[1u64] = ChannelInfo.new_of(.Item)
+    let b_gate: BaseConnSettings = BaseConnSettings.defaults()
+    b_gate.colors[0u64] = 2u8
+    b_gate.colors[1u64] = 3u8
+    let es: ItemConnSettings = ItemConnSettings.defaults()
+    es.mode = .Ext
+    es.stack_mode = .Count
+    es.extract_amount = 6i32
+    let _ = upsert_channel_conn(mut w, 0u64, 1u64, ConnEntry { consumer_id: c_src, side: FACE_NORTH, base: b_gate, kind: .Item { s: es } })
+    let _ = upsert_channel_conn(mut w, 0u64, 1u64, ConnEntry { consumer_id: c_dst, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+
+    let sh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move env))
+    // Lever OFF -> no transfer, proxy RS = 0.
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for _t in 0u64..15u64 { tick_world(mut w) }
+    }
+    assert std.sync.Shared.with_mutex<MockEnv, i64>(sh, |mut e: MockEnv| -> i64 { mock_count_item(e, p_dst, 0u64) }) == 0i64
+    assert w.cables[2u64].power_out[FACE_NORTH.to_u64()] == 0u8
+
+    // Lever ON -> RED+GREEN active -> proxy RS = 12, transfers 6 gold (leaving 4 < 5 -> GREEN turns off -> proxy RS = 0!).
+    std.sync.Shared.with_mutex<MockEnv, ()>(sh, |mut e: MockEnv| { e.rs_in.insert(p_lev, 15u8) })
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        tick_world(mut w)
+    }
+    assert w.cables[2u64].power_out[FACE_NORTH.to_u64()] == 12u8
+    // Unload lever chunk: RED color must be retained while unloaded!
+    std.sync.Shared.with_mutex<MockEnv, ()>(sh, |mut e: MockEnv| {
+        e.rs_in.insert(p_lev, 0u8)
+        let _ = e.unloaded.insert(p_lev)
+    })
+    provide { MockXnRead(sh), MockXnWrite(sh) } {
+        for _t in 0u64..20u64 { tick_world(mut w) }
+    }
+    assert (w.controllers[0u64].colors & (1u16 << 2u16)) != 0u16
+    assert std.sync.Shared.with_mutex<MockEnv, i64>(sh, |mut e: MockEnv| -> i64 { mock_count_item(e, p_dst, 0u64) }) == 6i64
+    assert std.sync.Shared.with_mutex<MockEnv, i64>(sh, |mut e: MockEnv| -> i64 { mock_count_item(e, p_src, 0u64) }) == 4i64
+    assert w.cables[2u64].power_out[FACE_NORTH.to_u64()] == 0u8
+    std.sync.Shared.release_mutex<MockEnv>(move sh)
+}
+
+test "whole-channel JSON copy/paste with unsidedBlocks and FilterModule tag/mod/damage/remote-controller matching" {
+    let env: MockEnv = MockEnv.new()
+    let p_a: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let p_b: Pos3 = pos3(0i32, 2i32, 64i32, 0i32)
+    mock_add_chest(mut env, p_a, 9u64)
+    mock_add_chest(mut env, p_b, 9u64)
+    let tag_ingot: u64 = prim.id_hash_full("c:ingots/iron")
+    let tv: Vec<u64> = Vec.new<u64>()
+    tv.push(tag_ingot)
+    env.tags.insert(mc_hash("iron_ingot"), move tv)
+    let tv2: Vec<u64> = Vec.new<u64>()
+    tv2.push(tag_ingot)
+    env.tags.insert(mc_hash("gold_ingot"), move tv2)
+    let dmg_k1: ItemKey = ItemKey { hash: mc_hash("iron_pickaxe"), meta_id: 1u32 }
+    let dmg_k2: ItemKey = ItemKey { hash: mc_hash("iron_pickaxe"), meta_id: 2u32 }
+    env.damages.insert(dmg_k1, 10u32)
+    env.damages.insert(dmg_k2, 50u32)
+
+    let w: XNetWorld = XNetWorld.new()
+    let _ = place_controller(mut w, pos3(0i32, 0i32, 64i32, 1i32), FACE_SOUTH)
+    let c_a: u32 = place_cable(mut w, pos3(0i32, 1i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    let c_b: u32 = place_cable(mut w, pos3(0i32, 2i32, 64i32, 1i32), .Connector, .Blue, 0u32) ?? 0u32
+    w.cables[0u64].name = "In"
+    w.cables[1u64].name = "Out"
+    rebuild_topology(mut w)
+
+    let ch0: ChannelInfo = ChannelInfo.new_of(.Item)
+    ch0.name = "CopyMe"
+    ch0.mode = .RoundRobin
+    w.controllers[0u64].channels[0u64] = move ch0
+    let es: ItemConnSettings = ItemConnSettings.defaults()
+    es.mode = .Ext
+    es.tags_mode = true
+    es.filters[0u64] = ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0u32 }
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_a, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: es } })
+    let _ = upsert_channel_conn(mut w, 0u64, 0u64, ConnEntry { consumer_id: c_b, side: FACE_NORTH, base: BaseConnSettings.defaults(), kind: .Item { s: ItemConnSettings.defaults() } })
+
+    let sh: std.sync.Shared<std.sync.Mutex<MockEnv>> = std.sync.Shared.new<std.sync.Mutex<MockEnv>>(std.sync.Mutex.new<MockEnv>(move env))
+    provide { MockXnRead(sh) } {
+        // Tag matching + damage matching + FilterModule mod/tag matching.
+        assert match_item_filter(w, 0u64, es, ItemKey { hash: mc_hash("gold_ingot"), meta_id: 0u32 })
+        assert !match_item_filter(w, 0u64, es, ItemKey { hash: mc_hash("diamond"), meta_id: 0u32 })
+        let ds: ItemConnSettings = ItemConnSettings.defaults()
+        ds.meta_mode = true
+        ds.filters[0u64] = dmg_k1
+        assert match_item_filter(w, 0u64, ds, dmg_k1)
+        assert !match_item_filter(w, 0u64, ds, dmg_k2)
+
+        let fm: FilterModuleData = FilterModuleData.empty()
+        fm.mod_mode = true
+        fm.slots[0u64] = ItemKey { hash: xn_hash("controller"), meta_id: 0u32 }
+        assert match_filter_module(w.catalog, fm, ItemKey { hash: xn_hash("router"), meta_id: 0u32 })
+        assert !match_filter_module(w.catalog, fm, ItemKey { hash: mc_hash("stone"), meta_id: 0u32 })
+
+        // Whole-channel copy -> paste into channel 1 (must start disabled, match In/Out by name!).
+        let .Some(js) = encode_channel_json(w, 0u64, 0u64) else { assert false
+        return }
+        assert paste_channel_json(mut w, 0u64, 1u64, js) == ""
+        assert w.controllers[0u64].channels[1u64].name == "CopyMe"
+        assert !w.controllers[0u64].channels[1u64].enabled
+        assert w.controllers[0u64].channels[1u64].mode == .RoundRobin
+        assert w.controllers[0u64].channels[1u64].connectors.len() == 2u64
+        let .Some(eia) = ChannelInfo.find_conn(w.controllers[0u64].channels[1u64], c_a, FACE_NORTH) else { assert false
+        return }
+        let .Item { s: pa } = w.controllers[0u64].channels[1u64].connectors[eia].kind else { assert false
+        return }
+        assert pa.mode == .Ext && pa.tags_mode
+    }
+    std.sync.Shared.release_mutex<MockEnv>(move sh)
+}
+
+test "MCP1 component round-trips and server-side spoofed C2S sanitization" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let fm_id: u32 = intern_facade_mimic(mut tbl, "minecraft:grass_block[snowy=false]")
+    assert fm_id >= component.BLOOD_META_ID_MIN
+    let .Some(fp) = component.ComponentInternTable.lookup_patch(tbl, fm_id) else { assert false
+        return }
+    assert patch_mimic(fp) == "minecraft:grass_block[snowy=false]"
+    assert component.ComponentPatch.get_payload(fp, COMP_MARROW_MIMIC).is_some()
+    // Air cannot be mimicked.
+    assert intern_facade_mimic(mut tbl, "minecraft:air") == 0u32
+
+    // Controller, Router, WirelessRouter, Connector MCP1 round-trips.
+    let cn: CableNode = CableNode.new(pos3(0i32, 0i32, 64i32, 0i32), .Connector, .Blue, 77u32)
+    cn.name = "ChestA"
+    cn.enabled_mask = 0x15u8
+    cn.energy = 500i64
+    let cm_id: u32 = intern_connector_meta(mut tbl, cn)
+    let .Some(cp) = component.ComponentInternTable.lookup_patch(tbl, cm_id) else { assert false
+        return }
+    let cm: ConnectorItemMeta = patch_connector_meta(cp)
+    assert cm.consumer_id == 77u32 && cm.name == "ChestA" && cm.enabled_mask == 0x15u8 && cm.energy == 500i64
+
+    let wr: WirelessRouterNode = WirelessRouterNode.new(pos3(0i32, 1i32, 64i32, 0i32), FACE_NORTH, Uuid128.zero())
+    wr.public_access = true
+    wr.energy = 9999i64
+    let wm_id: u32 = intern_wireless_meta(mut tbl, wr)
+    let .Some(wp) = component.ComponentInternTable.lookup_patch(tbl, wm_id) else { assert false
+        return }
+    let (pa, wen) = patch_wireless_meta(wp)
+    assert pa && wen == 9999i64
+
+    // Normal connector cannot spoof facing_override, speed=1, LogicFilter.Xor, or advanced RF rate!
+    let cfg: XNetConfig = XNetConfig.defaults()
+    let .Some(ei0) = ConnEntry.new_for(.Item, 1u32, FACE_NORTH) else { assert false
+        return }
+    let ei: ConnEntry = ei0
+    ei.base.facing_override = FACE_UP
+    ei.base.colors[0u64] = 99u8
+    let its: ItemConnSettings = ItemConnSettings.defaults()
+    its.speed = 1u8
+    its.filters[0u64] = ItemKey { hash: mc_hash("stone"), meta_id: META_ID_INVALID }
+    ei.kind = .Item { s: its }
+    ConnEntry.sanitize(mut ei, false, cfg)
+    assert ei.base.facing_override == FACE_NONE
+    assert ei.base.colors[0u64] == 0u8
+    let .Item { s: is2 } = ei.kind else { assert false
+        return }
+    assert is2.speed == 2u8 && is2.filters[0u64].hash == 0u64
+
+    let .Some(el0) = ConnEntry.new_for(.Logic, 1u32, FACE_NORTH) else { assert false
+        return }
+    let el: ConnEntry = el0
+    let ls: LogicConnSettings = LogicConnSettings.defaults()
+    ls.mode = .Output
+    ls.output.filter = .Xor
+    ls.output.impulse = true
+    ls.output.redstone_out = 99u8
+    el.kind = .Logic { s: ls }
+    ConnEntry.sanitize(mut el, false, cfg)
+    let .Logic { s: ls2 } = el.kind else { assert false
+        return }
+    assert ls2.output.filter == .Direct && !ls2.output.impulse && ls2.output.redstone_out == 15u8
+
+    // SimHost: out-of-reach & wrong-rev C2S packets are rejected and close the session.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 100.0f64 })
+    provide { marrow.SimHost(sim) } {
+        let bx: XnStateBox = new_live_box()
+        let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut bx.inner)
+        let _ = place_controller(mut sl[0u64].world, pos3(0i32, 0i32, 64i32, 0i32), FACE_NORTH)
+        sl[0u64].sessions.insert(1u32, PlayerSession {
+            player_id: 1u32, screen_id: SCREEN_CONTROLLER, screen_rev: 3u32,
+            pos: pos3(0i32, 0i32, 64i32, 0i32), locked_slot: NO_SLOT, carried: ItemStack.empty(),
+        })
+        // Wrong rev ignored.
+        handle_c2s_packet(mut sl[0u64], 1u32, C2sPacket { screen_id: SCREEN_CONTROLLER, screen_rev: 2u32, body: .CreateChannel { channel: 0u8, ch_type: .Item } }, 1u64)
+        let ct_chk: ChannelType = sl[0u64].world.controllers[0u64].channels[0u64].ch_type
+        assert ct_chk == .None
+        // Out of reach rejected and session closed!
+        handle_c2s_packet(mut sl[0u64], 1u32, C2sPacket { screen_id: SCREEN_CONTROLLER, screen_rev: 3u32, body: .CreateChannel { channel: 0u8, ch_type: .Item } }, 1u64)
+        let ct_chk: ChannelType = sl[0u64].world.controllers[0u64].channels[0u64].ch_type
+        assert ct_chk == .None
+        assert !sl[0u64].sessions.contains(1u32)
+    }
+    std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+}

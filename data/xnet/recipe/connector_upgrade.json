@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "d": "minecraft:diamond",
+    "o": "#c:ender_pearls",
+    "p": "minecraft:paper",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "po",
+    "dr"
+  ],
+  "result": {
+    "id": "xnet:connector_upgrade"
+  }
+}

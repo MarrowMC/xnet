@@ -1,0 +1,1894 @@
+namespace xnet
+
+// All 6 native Minecraft pixel-art GUIs (`kit_vanilla.VanillaTheme.light()`):
+//   1. `GuiController` (368x244: 8-channel matrix, 4 filter slots, RF bar, editors, player inv)
+//   2. `GuiRouter` (340x236: Local & Remote published channels, inline edit, auto-refresh)
+//   3. `GuiWirelessRouter` (212x88: Make public toggle, RF bar, antenna tier/range/status)
+//   4. `GuiConnector` (236x80: Name field + 6 neighbor icons + D/U/N/S/W/E enable toggles)
+//   5. `GuiFilterModule` (248x206: 30 ghost slots 6x5, BL/Dmg/NBT/Mod, tag list, player inv)
+//   6. `GuiConfig` (300x236: all 22 upstream Config.java options, 0 FE preset, Reset, Save)
+//
+// Strictly 0px radius, integer-snapped, recessed inset wells, chunky scrollbars,
+// Mojangles pixel font, JEI exclusion regions, and zero web-style cards or pill toggles.
+
+/// Active server-backed player GUI session.
+@derive(Copy, Eq)
+pub struct PlayerSession {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Open `SCREEN_*` ID (`SCREEN_NONE` when closed).
+    pub screen_id: u16
+    /// Monotonic revision to reject stale-screen C2S packets.
+    pub screen_rev: u32
+    /// Backing block coordinate (unused for `SCREEN_FILTER_MODULE`).
+    pub pos: Pos3
+    /// Locked player inventory slot (for open `xnet:filter_module`, else `NO_SLOT`).
+    pub locked_slot: u16
+    /// Server-authoritative carried cursor stack.
+    pub carried: ItemStack
+}
+
+/// Returns a closed `PlayerSession`.
+@budget(max_heap_allocs: 0)
+pub fn PlayerSession.closed() -> PlayerSession {
+    PlayerSession {
+        player_id: 0u32,
+        screen_id: SCREEN_NONE,
+        screen_rev: 0u32,
+        pos: pos3(0i32, 0i32, 0i32, 0i32),
+        locked_slot: NO_SLOT,
+        carried: ItemStack.empty(),
+    }
+}
+
+/// Pending tooltip to draw on `UiLayer.Tooltip`.
+pub struct TipBox {
+    /// Whether a tooltip is queued this frame.
+    pub active: bool
+    /// Primary title line.
+    pub title: str
+    /// Extra body lines.
+    pub lines: Vec<str>
+    /// RGBA colors matching `lines`.
+    pub colors: Vec<u32>
+    /// Optional mod name footer.
+    pub mod_name: str
+}
+
+priv fn TipBox.empty() -> TipBox {
+    TipBox { active: false, title: "", lines: Vec.new<str>(), colors: Vec.new<u32>(), mod_name: "" }
+}
+
+priv fn tip_simple(mut t: TipBox, title: str) {
+    t.active = true
+    t.title = title.clone()
+    t.lines.clear()
+    t.colors.clear()
+    t.mod_name = ""
+}
+
+priv fn tip_two(mut t: TipBox, title: str, sub: str, col: u32) {
+    t.active = true
+    t.title = title.clone()
+    t.lines.clear()
+    t.colors.clear()
+    t.lines.push(sub.clone())
+    t.colors.push(col)
+    t.mod_name = ""
+}
+
+priv fn tip_item(mut t: TipBox, cat: ItemCatalog, key: ItemKey) needs { marrow.Ui } {
+    if !ItemKey.is_valid(key) { return }
+    t.active = true
+    t.lines.clear()
+    t.colors.clear()
+    t.mod_name = ""
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Ui.item_tooltip_lines(key.hash, key.meta_id, mut probe[0u64..0u64])
+    if total > 0i64 && total.to_u64() <= marrow.TOOLTIP_MAX_QUERY_BYTES {
+        let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+        let got: i64 = marrow.Ui.item_tooltip_lines(key.hash, key.meta_id, mut buf.view_of_mut())
+        if got > 0i64 {
+            let used: u64 = if got.to_u64() > buf.len() { buf.len() } else { got.to_u64() }
+            let src: [u8] = buf.view_of()[0u64..used]
+            if marrow.decode_tooltip_lines_header(src) is .Some((cnt, _fl)) {
+                let off: u64 = marrow.TOOLTIP_LINES_HDR_BYTES
+                let first: bool = true
+                for _i in 0u16..cnt {
+                    let .Some((sp, next_off)) = marrow.decode_tooltip_line_at(src, off) else { break }
+                    off = next_off
+                    if sp.text_off + sp.text_len <= src.len() {
+                        let s: str = std.text.from_utf8_slice(src[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+                        if first {
+                            t.title = move s
+                            first = false
+                        } else {
+                            t.lines.push(move s)
+                            t.colors.push(if sp.rgba != 0u32 { sp.rgba } else { 0xAAAAAAFFu32 })
+                        }
+                    }
+                }
+                if !first { return }
+            }
+        }
+    }
+    t.title = ItemCatalog.name_of(cat, key.hash)
+}
+
+/// Client-only transient UI state (never persisted to disk or world saves).
+pub struct XnUiState {
+    /// True when the local `GuiConfig` screen is open.
+    pub config_open: bool
+    /// True when `GuiConfig` should be opened on the next client tick (from `/xnet config`).
+    pub pending_open_config: bool
+    /// True when `GuiConfig` draft needs initializing from `w.config`.
+    pub cfg_init: bool
+    /// Editable string drafts for the 20 integer config options.
+    pub cfg_texts: Vec<str>
+    /// Editable client toggle draft.
+    pub cfg_show_non_facaded: bool
+    /// Editable `unsidedBlocks` CSV draft.
+    pub cfg_unsided: str
+    /// Config screen scroll offset.
+    pub cfg_scroll: f32
+    /// True when `GuiConfig` requested saving directly to `marrow.Save` (local/menu mode).
+    pub cfg_save_pending: bool
+    /// True when `GuiConfig` requested closing.
+    pub cfg_close_pending: bool
+
+    /// True while any text input holds keyboard focus.
+    pub text_focused: bool
+    /// Set on first Escape press to blur focused text input.
+    pub request_blur: bool
+    /// Previous-frame key/mouse states for edge detection.
+    pub prev_esc: bool
+    /// Previous E key state.
+    pub prev_e: bool
+    /// Previous Up key state.
+    pub prev_up: bool
+    /// Previous Down key state.
+    pub prev_down: bool
+    /// Previous C key state.
+    pub prev_c: bool
+    /// Previous V key state.
+    pub prev_v: bool
+    /// Previous mouse buttons bitmask.
+    pub prev_mb: u32
+    /// LMB just pressed this frame.
+    pub lmb_edge: bool
+    /// RMB just pressed this frame.
+    pub rmb_edge: bool
+
+    /// Controller search bar query.
+    pub search_text: str
+    /// Controller selected channel (`-1` none, `0..=7`).
+    pub sel_channel: i32
+    /// Controller selected row index (`-1` none).
+    pub sel_row: i32
+    /// Controller selected connector `SidedPos` (valid when `has_sel_conn`).
+    pub sel_conn: SidedPos
+    /// Whether `sel_conn` is valid.
+    pub has_sel_conn: bool
+    /// Channel type chosen in the empty-channel creator (`Item/Fluid/Energy/Logic`).
+    pub create_type: ChannelType
+    /// Controller matrix scroll offset in logical px.
+    pub ctrl_scroll: f32
+    /// Last clicked row index for double-click highlight detection.
+    pub last_click_row: i32
+    /// Client tick of `last_click_row`.
+    pub last_click_tick: u64
+    /// Cached connected block rows for the open Controller.
+    pub cached_blocks: Vec<ConnectedBlockView>
+    /// World revision at which `cached_blocks` was refreshed.
+    pub cached_blocks_rev: u64
+    /// Client tick of last `cached_blocks` refresh.
+    pub cached_blocks_tick: u64
+
+    /// Modal dialog text (`""` = closed).
+    pub modal_text: str
+    /// True when modal is an error (red title), false when info/confirm.
+    pub modal_is_error: bool
+    /// When `>= 0`, modal is a confirm dialog to remove channel `modal_confirm_rm_ch`.
+    pub modal_confirm_rm_ch: i32
+
+    /// In-session clipboard JSON mirror (also written to OS clipboard via `Ui.set_clipboard` when `<= 16 KiB`).
+    pub clip_json: str
+    /// Pending JSON to push to `Ui.set_clipboard` on the next `on_hud_2d` / `on_client_tick`.
+    pub pending_clip_out: str
+
+    /// Router local/remote scroll offsets.
+    pub rtr_local_scroll: f32
+    /// Router remote scroll offset.
+    pub rtr_remote_scroll: f32
+    /// Cached Router local channels.
+    pub rtr_local: Vec<RouterChannelView>
+    /// Cached Router remote channels.
+    pub rtr_remote: Vec<RouterChannelView>
+    /// Last tick Router lists were refreshed (auto-refresh every 20 ticks).
+    pub rtr_refresh_tick: u64
+    /// Last world rev Router lists were refreshed.
+    pub rtr_refresh_rev: u64
+
+    /// Filter Module tag input text.
+    pub fm_tag_input: str
+    /// Filter Module tag list scroll.
+    pub fm_tag_scroll: f32
+
+    /// Pending C2S packets to flush via `marrow.Net.send_server`.
+    pub outbox: Vec<C2sPacket>
+    /// Pending local screen close flag.
+    pub pending_close_local: bool
+}
+
+/// Creates a fresh `XnUiState`.
+pub fn XnUiState.new() -> XnUiState {
+    XnUiState {
+        config_open: false,
+        pending_open_config: false,
+        cfg_init: false,
+        cfg_texts: Vec.new<str>(),
+        cfg_show_non_facaded: true,
+        cfg_unsided: "",
+        cfg_scroll: 0.0f32,
+        cfg_save_pending: false,
+        cfg_close_pending: false,
+        text_focused: false,
+        request_blur: false,
+        prev_esc: false,
+        prev_e: false,
+        prev_up: false,
+        prev_down: false,
+        prev_c: false,
+        prev_v: false,
+        prev_mb: 0u32,
+        lmb_edge: false,
+        rmb_edge: false,
+        search_text: "",
+        sel_channel: -1i32,
+        sel_row: -1i32,
+        sel_conn: SidedPos { pos: pos3(0i32, 0i32, 0i32, 0i32), side: 0u8 },
+        has_sel_conn: false,
+        create_type: .Item,
+        ctrl_scroll: 0.0f32,
+        last_click_row: -1i32,
+        last_click_tick: 0u64,
+        cached_blocks: Vec.new<ConnectedBlockView>(),
+        cached_blocks_rev: 0u64,
+        cached_blocks_tick: 0u64,
+        modal_text: "",
+        modal_is_error: false,
+        modal_confirm_rm_ch: -1i32,
+        clip_json: "",
+        pending_clip_out: "",
+        rtr_local_scroll: 0.0f32,
+        rtr_remote_scroll: 0.0f32,
+        rtr_local: Vec.new<RouterChannelView>(),
+        rtr_remote: Vec.new<RouterChannelView>(),
+        rtr_refresh_tick: 0u64,
+        rtr_refresh_rev: 0u64,
+        fm_tag_input: "",
+        fm_tag_scroll: 0.0f32,
+        outbox: Vec.new<C2sPacket>(),
+        pending_close_local: false,
+    }
+}
+
+/// Resets per-screen transient UI state (preserving `clip_json` across screen opens in one session).
+pub fn XnUiState.reset_screen(mut u: XnUiState) {
+    u.text_focused = false
+    u.request_blur = true
+    u.search_text = ""
+    u.sel_channel = -1i32
+    u.sel_row = -1i32
+    u.has_sel_conn = false
+    u.create_type = .Item
+    u.ctrl_scroll = 0.0f32
+    u.last_click_row = -1i32
+    u.last_click_tick = 0u64
+    u.cached_blocks.clear()
+    u.cached_blocks_rev = 0u64
+    u.cached_blocks_tick = 0u64
+    u.modal_text = ""
+    u.modal_is_error = false
+    u.modal_confirm_rm_ch = -1i32
+    u.rtr_local_scroll = 0.0f32
+    u.rtr_remote_scroll = 0.0f32
+    u.rtr_local.clear()
+    u.rtr_remote.clear()
+    u.rtr_refresh_tick = 0u64
+    u.rtr_refresh_rev = 0u64
+    u.fm_tag_input = ""
+    u.fm_tag_scroll = 0.0f32
+    u.config_open = false
+    u.cfg_init = false
+    u.cfg_scroll = 0.0f32
+    u.cfg_close_pending = false
+    u.outbox.clear()
+}
+
+/// Triggers a paste of the current clipboard JSON onto the selected connector or channel.
+pub fn ui_trigger_paste_connector(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) {
+    if u.sel_channel < 0i32 || !u.has_sel_conn {
+        u.modal_text = "Nothing selected!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return
+    }
+    if u.clip_json.is_empty() {
+        u.modal_text = "Error reading from clipboard!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return
+    }
+    if cfg.controller_max_paste >= 0i64 && u.clip_json.len().to_i64() > cfg.controller_max_paste {
+        u.modal_text = "Clipboard too large!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return
+    }
+    push_c2s(mut u, sess, .PasteConnector {
+        channel: u.sel_channel.to_u8(),
+        sp: u.sel_conn,
+        json: u.clip_json.clone(),
+    })
+}
+
+/// Triggers a paste of the current clipboard JSON into the selected empty channel.
+pub fn ui_trigger_paste_channel(mut u: XnUiState, sess: PlayerSession, cfg: XNetConfig) {
+    if u.sel_channel < 0i32 { return }
+    if u.clip_json.is_empty() {
+        u.modal_text = "Error reading from clipboard!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return
+    }
+    if cfg.controller_max_paste >= 0i64 && u.clip_json.len().to_i64() > cfg.controller_max_paste {
+        u.modal_text = "Clipboard too large!"
+        u.modal_is_error = true
+        u.modal_confirm_rm_ch = -1i32
+        return
+    }
+    push_c2s(mut u, sess, .PasteChannel {
+        channel: u.sel_channel.to_u8(),
+        json: u.clip_json.clone(),
+    })
+}
+
+priv fn push_c2s(mut u: XnUiState, sess: PlayerSession, move body: C2sBody) {
+    if u.outbox.len() < 64u64 {
+        u.outbox.push(C2sPacket { screen_id: sess.screen_id, screen_rev: sess.screen_rev, body: move body })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel-art drawing primitives (0px radius, integer-snapped)
+// ---------------------------------------------------------------------------
+
+priv fn fill_r(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(kit_vanilla.snap_rect(r), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: 0u32,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn frame_r(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_r(marrow.rect(s.x, s.y, s.w, 1.0f32), rgba)
+    fill_r(marrow.rect(s.x, s.y + s.h - 1.0f32, s.w, 1.0f32), rgba)
+    fill_r(marrow.rect(s.x, s.y, 1.0f32, s.h), rgba)
+    fill_r(marrow.rect(s.x + s.w - 1.0f32, s.y, 1.0f32, s.h), rgba)
+}
+
+priv fn inset_well(r: marrow.Rect, bg: u32) needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_r(s, bg)
+    fill_r(marrow.rect(s.x, s.y, s.w, 1.0f32), 0x3737_37FFu32)
+    fill_r(marrow.rect(s.x, s.y, 1.0f32, s.h), 0x3737_37FFu32)
+    fill_r(marrow.rect(s.x, s.y + s.h - 1.0f32, s.w, 1.0f32), 0xFFFF_FFFFu32)
+    fill_r(marrow.rect(s.x + s.w - 1.0f32, s.y, 1.0f32, s.h), 0xFFFF_FFFFu32)
+}
+
+/// Crisp compact Minecraft beveled pixel button. Returns `1` on LMB, `2` on RMB, `0` otherwise.
+priv fn px_btn(
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    pressed: bool,
+    bg_override: u32,
+    text_col: u32,
+    lmb: bool,
+    rmb: bool,
+    modal_open: bool,
+) -> u8 needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    let hov: bool = !modal_open && enabled && marrow.Ui.hit_test(s)
+    let bg: u32 = if !enabled {
+        0x5C5C_5CFFu32
+    } else if bg_override != 0u32 {
+        bg_override
+    } else if pressed {
+        0x5A72_94FFu32
+    } else if hov {
+        0x7D8C_B5FFu32
+    } else {
+        0x6E6E_6EFFu32
+    }
+    let hi: u32 = if !enabled { 0x6E6E_6EFFu32 } else if pressed { 0x2A2A_2AFFu32 } else { 0xB8B8_B8FFu32 }
+    let lo: u32 = if !enabled { 0x4444_44FFu32 } else if pressed { 0xC8C8_C8FFu32 } else { 0x3838_38FFu32 }
+    let bd: u32 = if hov { 0xFFFF_FFFFu32 } else { 0x1414_14FFu32 }
+
+    fill_r(s, bg)
+    fill_r(marrow.rect(s.x + 1.0f32, s.y + 1.0f32, s.w - 2.0f32, 1.0f32), hi)
+    fill_r(marrow.rect(s.x + 1.0f32, s.y + 1.0f32, 1.0f32, s.h - 2.0f32), hi)
+    fill_r(marrow.rect(s.x + 1.0f32, s.y + s.h - 2.0f32, s.w - 2.0f32, 1.0f32), lo)
+    fill_r(marrow.rect(s.x + s.w - 2.0f32, s.y + 1.0f32, 1.0f32, s.h - 2.0f32), lo)
+    frame_r(s, bd)
+
+    if !label.is_empty() {
+        let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+        let sc: f32 = if tw > s.w - 3.0f32 && s.w > 8.0f32 { 0.75f32 } else { 1.0f32 }
+        let tw2: f32 = marrow.Ui.measure_text(label, 0u8, sc, marrow.GLYPH_FLAG_SHADOW)
+        let lh: f32 = marrow.Ui.line_height(0u8, sc)
+        let tx: f32 = kit_vanilla.snap_px(s.x + (s.w - tw2) * 0.5f32)
+        let ty: f32 = kit_vanilla.snap_px(s.y + (s.h - lh) * 0.5f32 + 0.5f32)
+        let col: u32 = if !enabled { 0xA0A0_A0FFu32 } else if text_col != 0u32 { text_col } else if hov { 0xFFFF_A0FFu32 } else { 0xF2F2_EFFFu32 }
+        let fl: u8 = if text_col == 0x1111_11FFu32 { marrow.GLYPH_FLAG_NO_NODE } else { marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE }
+        marrow.Ui.glyph_run(id, label, tx, ty, 0u8, sc, col, fl)
+    }
+    if hov && lmb { 1u8 } else if hov && rmb { 2u8 } else { 0u8 }
+}
+
+priv fn draw_text_dark(id: str, s: str, x: f32, y: f32, col: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run(id, s, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), 0u8, 1.0f32, col, marrow.GLYPH_FLAG_NO_NODE)
+}
+
+priv fn draw_text_sm(id: str, s: str, x: f32, y: f32, sc: f32, col: u32, shadow: bool) needs { marrow.Ui } {
+    let fl: u8 = if shadow { marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE } else { marrow.GLYPH_FLAG_NO_NODE }
+    marrow.Ui.glyph_run(id, s, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), 0u8, sc, col, fl)
+}
+
+priv fn draw_edit(
+    id: str,
+    val: str,
+    placeholder: str,
+    max_bytes: u32,
+    r: marrow.Rect,
+    mut u: XnUiState,
+) -> marrow.InputResult needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    inset_well(s, 0x1414_14FFu32)
+    let inner: marrow.Rect = marrow.rect(s.x + 2.0f32, s.y + 1.0f32, s.w - 4.0f32, s.h - 2.0f32)
+    let res: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, inner, marrow.EDIT_FLAG_BORDERLESS)
+    if res.focused {
+        u.text_focused = true
+        frame_r(s, 0xFFFF_FFFFu32)
+    }
+    res
+}
+
+priv fn draw_color_swatch(
+    r: marrow.Rect,
+    col_idx: u8,
+    tip_title: str,
+    shift: bool,
+    lmb: bool,
+    rmb: bool,
+    modal_open: bool,
+    mut tip: TipBox,
+) -> Option<u8> needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    let hov: bool = !modal_open && marrow.Ui.hit_test(s)
+    inset_well(s, logic_color_rgba(col_idx))
+    if col_idx == 0u8 {
+        // Subtle dark-gray diagonal/dot so OFF is clearly distinct from a hole.
+        fill_r(marrow.rect(s.x + 2.0f32, s.y + 2.0f32, s.w - 4.0f32, s.h - 4.0f32), 0x1A1A_1AFFu32)
+        fill_r(marrow.rect(s.x + s.w * 0.5f32 - 1.0f32, s.y + s.h * 0.5f32 - 1.0f32, 2.0f32, 2.0f32), 0x4A4A_4AFFu32)
+    }
+    if hov {
+        frame_r(s, 0xFFFF_FFFFu32)
+        tip_two(mut tip, "${tip_title}: ${logic_color_name(col_idx)}", "LMB next, RMB prev, Shift clear", 0xAAAAAAFFu32)
+        if lmb {
+            return .Some(if shift { 0u8 } else { (col_idx + 1u8) % LOGIC_COLOR_COUNT })
+        }
+        if rmb {
+            return .Some(if shift { 0u8 } else { (col_idx + LOGIC_COLOR_COUNT - 1u8) % LOGIC_COLOR_COUNT })
+        }
+    }
+    .None
+}
+
+priv fn draw_energy_bar(r: marrow.Rect, cur: i64, max_v: i64, out_of_rf: bool, mut tip: TipBox) needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    inset_well(s, 0x1B12_12FFu32)
+    let iw: f32 = s.w - 2.0f32
+    let ih: f32 = s.h - 2.0f32
+    if max_v > 0i64 && cur > 0i64 && iw > 0.0f32 {
+        let clamped: i64 = clamp_i64(cur, 0i64, max_v)
+        let frac: f32 = (clamped.to_f64() / max_v.to_f64()).to_f32()
+        let fw: f32 = kit_vanilla.snap_px(iw * frac)
+        let ew: f32 = if fw < 1.0f32 { 1.0f32 } else if fw > iw { iw } else { fw }
+        fill_r(marrow.rect(s.x + 1.0f32, s.y + 1.0f32, ew, ih), 0xC420_20FFu32)
+        if ih >= 4.0f32 {
+            fill_r(marrow.rect(s.x + 1.0f32, s.y + 2.0f32, ew, 2.0f32), 0xF052_52FFu32)
+        }
+    }
+    if out_of_rf {
+        frame_r(s, 0xFF55_55FFu32)
+    }
+    if marrow.Ui.hit_test(s) {
+        if out_of_rf {
+            tip_two(mut tip, "Energy: ${cur} / ${max_v} FE", "Not enough RF/FE to run!", 0xFF55_55FFu32)
+        } else {
+            tip_simple(mut tip, "Energy: ${cur} / ${max_v} FE")
+        }
+    }
+}
+
+priv fn make_item_view(cat: ItemCatalog, st: ItemStack, show_count: bool) -> marrow.ItemView needs { marrow.WorldRead } {
+    if ItemStack.is_empty(st) { return marrow.item_view_empty() }
+    let id: str = ItemCatalog.id_of(cat, st.key.hash)
+    let cnt_i64: i64 = if show_count { st.count } else { 1i64 }
+    let cnt_u32: u32 = if cnt_i64 <= 0i64 { 0u32 } else if cnt_i64 > 999_999i64 { 999_999u32 } else { cnt_i64.to_u32() }
+    let rk: resource.ResourceKey = ItemKey.to_resource_key(st.key)
+    let dmg: u32 = 0u32
+    let max_dmg: u32 = 0u32
+    let glint: bool = false
+    if st.key.meta_id != 0u32 && st.key.meta_id != META_ID_INVALID {
+        if marrow.WorldRead.item_details_for(st.key.hash, st.key.meta_id) is .Some(det) {
+            dmg = det.damage
+            max_dmg = det.max_damage
+            glint = (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 || det.enchant_count > 0u32
+        }
+    }
+    marrow.ItemView {
+        id: move id,
+        nbt_hash: st.key.meta_id.to_u64(),
+        count: cnt_u32,
+        max_damage: max_dmg,
+        damage: dmg,
+        cooldown01: 0.0f32,
+        glint: glint,
+        is_fluid: false,
+        key: rk.bits,
+        count_i64: cnt_i64,
+    }
+}
+
+/// Draws a ghost filter slot. Returns `1` to set from carried, `2` to clear, `0` otherwise.
+priv fn draw_ghost_slot(
+    id: str,
+    cat: ItemCatalog,
+    key: ItemKey,
+    r: marrow.Rect,
+    enabled: bool,
+    carrying: bool,
+    lmb: bool,
+    rmb: bool,
+    modal_open: bool,
+    mut tip: TipBox,
+) -> u8 needs { marrow.Ui, marrow.WorldRead } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    inset_well(s, if enabled { 0x8B8B_8BFFu32 } else { 0x6A6A_6AFFu32 })
+    if ItemKey.is_valid(key) {
+        let iv: marrow.ItemView = make_item_view(cat, ItemStack.new(key.hash, key.meta_id, 1i64), false)
+        marrow.Ui.item(id, iv, marrow.rect(s.x + 1.0f32, s.y + 1.0f32, 16.0f32, 16.0f32))
+    }
+    let hov: bool = !modal_open && enabled && marrow.Ui.hit_test(s)
+    if hov {
+        fill_r(marrow.rect(s.x + 1.0f32, s.y + 1.0f32, 16.0f32, 16.0f32), 0xFFFF_FF55u32)
+        if !carrying && ItemKey.is_valid(key) {
+            tip_item(mut tip, cat, key)
+        }
+        if rmb { return 2u8 }
+        if lmb { return if carrying { 1u8 } else { 2u8 } }
+    }
+    0u8
+}
+
+priv fn draw_player_inv(
+    th: kit_vanilla.VanillaTheme,
+    cat: ItemCatalog,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    ox: f32,
+    oy: f32,
+    modal_open: bool,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let carrying: bool = !ItemStack.is_empty(inv.carried)
+    // Main 3x9 (slots 9..36).
+    for row in 0u64..3u64 {
+        for col in 0u64..9u64 {
+            let slot: u64 = 9u64 + row * 9u64 + col
+            let r: marrow.Rect = marrow.rect(ox + col.to_f32() * 18.0f32, oy + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let st: ItemStack = inv.slots[slot]
+            let locked: bool = slot == sess.locked_slot.to_u64()
+            let fl: u8 = if locked || modal_open { marrow.SLOT_FLAG_PLAYER_INV | marrow.SLOT_FLAG_IGNORED } else { marrow.SLOT_FLAG_PLAYER_INV }
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "xn.pi.${slot}", make_item_view(cat, st, true), fl, r)
+            if locked {
+                kit_vanilla.mc_slot_overlay_sdk(r, 0x0000_0066u32)
+            } else if !modal_open {
+                if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                    push_c2s(mut u, sess, .PlayerSlot { slot: slot.to_u16(), click: clk })
+                }
+            }
+            if !modal_open && !carrying && !ItemStack.is_empty(st) && marrow.Ui.hit_test(r) {
+                tip_item(mut tip, cat, st.key)
+            }
+        }
+    }
+    // Hotbar 1x9 (slots 0..9).
+    let hy: f32 = oy + 58.0f32
+    for col in 0u64..9u64 {
+        let r: marrow.Rect = marrow.rect(ox + col.to_f32() * 18.0f32, hy, 18.0f32, 18.0f32)
+        let st: ItemStack = inv.slots[col]
+        let locked: bool = col == sess.locked_slot.to_u64()
+        let fl: u8 = if locked || modal_open { marrow.SLOT_FLAG_PLAYER_INV | marrow.SLOT_FLAG_IGNORED } else { marrow.SLOT_FLAG_PLAYER_INV }
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "xn.pi.${col}", make_item_view(cat, st, true), fl, r)
+        if locked {
+            kit_vanilla.mc_slot_overlay_sdk(r, 0x0000_0066u32)
+        } else if !modal_open {
+            if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                push_c2s(mut u, sess, .PlayerSlot { slot: col.to_u16(), click: clk })
+            }
+        }
+        if !modal_open && !carrying && !ItemStack.is_empty(st) && marrow.Ui.hit_test(r) {
+            tip_item(mut tip, cat, st.key)
+        }
+    }
+}
+
+priv fn opt_i32_str(v: i32) -> str {
+    if v == OPT_NONE_I32 { "" } else { "${v}" }
+}
+
+priv fn parse_opt_i32(s: str, lo: i32, hi: i32) -> Option<i32> {
+    let t: str = s.trim()
+    if t.is_empty() { return .Some(OPT_NONE_I32) }
+    if t == "-" { return .None }
+    let .Some(v) = parse_i64_strict(t) else { return .None }
+    .Some(clamp_i64(v, lo.to_i64(), hi.to_i64()).to_i32())
+}
+
+priv fn draw_cell_badge(r: marrow.Rect, e: ConnEntry) needs { marrow.Ui } {
+    let ix: f32 = r.x + 2.0f32
+    let iy: f32 = r.y + 3.0f32
+    let iw: f32 = r.w - 4.0f32
+    let ih: f32 = r.h - 6.0f32
+    let (bg, code, fg): (u32, str, u32) = match e.kind {
+        .Item { s } => if s.mode == .Ins { (0x6DC6_C6FFu32, "I", 0x1111_11FFu32) } else { (0xE89B_4CFFu32, "E", 0x1111_11FFu32) },
+        .Fluid { s } => if s.mode == .Ins { (0x6DC6_C6FFu32, "I", 0x1111_11FFu32) } else { (0xE89B_4CFFu32, "E", 0x1111_11FFu32) },
+        .Energy { s } => if s.mode == .Ins { (0x6DC6_C6FFu32, "I", 0x1111_11FFu32) } else { (0xE89B_4CFFu32, "E", 0x1111_11FFu32) },
+        .Logic { s } => if s.mode == .Sensor { (0xE066_FFFFu32, "S", 0x1111_11FFu32) } else { (0xE024_24FFu32, "*", 0xFFFF_FFFFu32) },
+    }
+    fill_r(marrow.rect(ix, iy, iw, ih), bg)
+    let tw: f32 = marrow.Ui.measure_text(code, 0u8, 1.0f32, 0u8)
+    let tx: f32 = kit_vanilla.snap_px(r.x + (r.w - tw) * 0.5f32)
+    let ty: f32 = kit_vanilla.snap_px(r.y + 4.0f32)
+    marrow.Ui.glyph_run("xn.cb", code, tx, ty, 0u8, 1.0f32, fg, marrow.GLYPH_FLAG_NO_NODE)
+}
+
+// ---------------------------------------------------------------------------
+// 1. GuiController (368 x 244)
+// ---------------------------------------------------------------------------
+
+priv fn draw_connector_editor(
+    w: XNetWorld,
+    ci: u64,
+    ch: u64,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    left: f32,
+    top: f32,
+    shift: bool,
+    modal_open: bool,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let wx: f32 = left + 188.0f32
+    let wy: f32 = top + 49.0f32
+    let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+    if ct == .None || !u.has_sel_conn {
+        draw_text_dark("xn.ce.hint", "Select a grid cell", wx + 40.0f32, wy + 48.0f32, 0x4040_40FFu32)
+        return
+    }
+    let sp: SidedPos = u.sel_conn
+    let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+    let .Some(ki_u) = w.cable_by_pos.lookup(cpos) else {
+        draw_text_dark("xn.ce.miss", "Connector removed", wx + 40.0f32, wy + 48.0f32, 0x5522_22FFu32)
+        return
+    }
+    let ki: u64 = ki_u.to_u64()
+    let cid: u32 = w.cables[ki].consumer_id
+    let cside: u8 = face_opposite(sp.side)
+    let adv: bool = w.cables[ki].kind == .AdvancedConnector
+    let lmb: bool = u.lmb_edge
+    let rmb: bool = u.rmb_edge
+    let carrying: bool = !ItemStack.is_empty(inv.carried)
+
+    let .Some(ei) = ChannelInfo.find_conn(w.controllers[ci].channels[ch], cid, cside) else {
+        let lbl: str = "${sp.pos.x},${sp.pos.y},${sp.pos.z} (${face_letter(sp.side)})"
+        draw_text_dark("xn.ce.sp", lbl, wx + 12.0f32, wy + 16.0f32, 0x3030_30FFu32)
+        if px_btn("xn.ce.new", "Create", marrow.rect(wx + 52.0f32, wy + 34.0f32, 70.0f32, 16.0f32), true, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+            push_c2s(mut u, sess, .CreateConnector { channel: ch.to_u8(), sp: sp })
+        }
+        let pr: marrow.Rect = marrow.rect(wx + 52.0f32, wy + 56.0f32, 70.0f32, 16.0f32)
+        if px_btn("xn.ce.pst", "Paste", pr, true, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+            ui_trigger_paste_connector(mut u, sess, w.config)
+        }
+        if !modal_open && marrow.Ui.hit_test(pr) {
+            tip_simple(mut tip, "Create connector from clipboard")
+        }
+        return
+    }
+
+    let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+    let changed: bool = false
+
+    // Header row (y = wy + 3): side override, 4 color swatches, RS mode, remove 'x'.
+    let allow_fov: bool = adv && match e.kind {
+        .Item { .. } => true,
+        .Fluid { s } => s.mode == .Ins,
+        .Energy { s } => s.mode == .Ins,
+        .Logic { s } => s.mode == .Sensor,
+    }
+    let eff_f: u8 = BaseConnSettings.access_face(e.base, cside, allow_fov)
+    let fr: marrow.Rect = marrow.rect(wx + 3.0f32, wy + 3.0f32, 34.0f32, 13.0f32)
+    let fc: u8 = px_btn("xn.ce.fac", "S:${face_letter(eff_f)}", fr, allow_fov, e.base.facing_override < 6u8 && allow_fov, 0u32, 0u32, lmb, rmb, modal_open)
+    if fc == 1u8 {
+        e.base.facing_override = (eff_f + 1u8) % 6u8
+        changed = true
+    } else if fc == 2u8 {
+        e.base.facing_override = (eff_f + 5u8) % 6u8
+        changed = true
+    }
+    if !modal_open && marrow.Ui.hit_test(fr) {
+        if allow_fov {
+            tip_two(mut tip, "Side: ${face_name_upper(eff_f)}", "Click to change accessed face", 0xAAAAAAFFu32)
+        } else {
+            tip_two(mut tip, "Side: ${face_name_upper(eff_f)}", "Requires Advanced Connector", 0xAAAAAAFFu32)
+        }
+    }
+
+    for i in 0u64..4u64 {
+        let cr: marrow.Rect = marrow.rect(wx + 41.0f32 + i.to_f32() * 14.0f32, wy + 3.0f32, 12.0f32, 13.0f32)
+        if draw_color_swatch(cr, e.base.colors[i], "Enable on color", shift, lmb, rmb, modal_open, mut tip) is .Some(nc) {
+            e.base.colors[i] = nc
+            changed = true
+        }
+    }
+
+    let rsr: marrow.Rect = marrow.rect(wx + 101.0f32, wy + 3.0f32, 36.0f32, 13.0f32)
+    let rsc: u8 = px_btn("xn.ce.rs", RsMode.short_label(e.base.rs_mode), rsr, true, e.base.rs_mode != .Ignored, 0u32, 0u32, lmb, rmb, modal_open)
+    if rsc == 1u8 {
+        e.base.rs_mode = RsMode.from_u8((RsMode.to_u8(e.base.rs_mode) + 1u8) % 4u8) ?? .Ignored
+        changed = true
+    } else if rsc == 2u8 {
+        e.base.rs_mode = RsMode.from_u8((RsMode.to_u8(e.base.rs_mode) + 3u8) % 4u8) ?? .Ignored
+        changed = true
+    }
+    if !modal_open && marrow.Ui.hit_test(rsr) { tip_simple(mut tip, RsMode.tooltip(e.base.rs_mode)) }
+
+    let rmr: marrow.Rect = marrow.rect(wx + 159.0f32, wy + 3.0f32, 12.0f32, 13.0f32)
+    if px_btn("xn.ce.rm", "x", rmr, true, false, 0x8F2D_2DFFu32, 0u32, lmb, rmb, modal_open) == 1u8 {
+        push_c2s(mut u, sess, .RemoveConnector { channel: ch.to_u8(), sp: sp })
+        return
+    }
+    if !modal_open && marrow.Ui.hit_test(rmr) { tip_simple(mut tip, "Remove this connector") }
+
+    // Type-specific editor body.
+    match e.kind {
+        .Item { s: s0 } => {
+            let s: ItemConnSettings = s0
+            let is_ext: bool = s.mode == .Ext
+            let mr: marrow.Rect = marrow.rect(wx + 3.0f32, wy + 19.0f32, 32.0f32, 13.0f32)
+            let mbg: u32 = if is_ext { 0xB86B_24FFu32 } else { 0x2F7E_7EFFu32 }
+            if px_btn("xn.it.m", InsExtMode.label(s.mode), mr, true, false, mbg, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.mode = if is_ext { .Ins } else { .Ext }
+                changed = true
+            }
+            let smr: marrow.Rect = marrow.rect(wx + 38.0f32, wy + 19.0f32, 42.0f32, 13.0f32)
+            if px_btn("xn.it.sm", StackMode.label(s.stack_mode), smr, is_ext, false, 0u32, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.stack_mode = StackMode.from_u8((StackMode.to_u8(s.stack_mode) + 1u8) % 3u8) ?? .Single
+                changed = true
+            }
+            if is_ext && s.stack_mode == .Count {
+                let ear: marrow.Rect = marrow.rect(wx + 83.0f32, wy + 19.0f32, 26.0f32, 13.0f32)
+                let er: marrow.InputResult = draw_edit("xn.it.ea", opt_i32_str(s.extract_amount), "1", 3u32, ear, mut u)
+                if er.changed {
+                    if parse_opt_i32(er.value, 1i32, 64i32) is .Some(nv) { s.extract_amount = nv
+changed = true }
+                }
+                if !modal_open && er.hovered { tip_simple(mut tip, "Items to extract per op (1-64)") }
+            }
+            let spr: marrow.Rect = marrow.rect(wx + 113.0f32, wy + 19.0f32, 36.0f32, 13.0f32)
+            let spc: u8 = px_btn("xn.it.sp", "${s.speed.to_u32() * 5u32}t", spr, is_ext, false, 0u32, 0u32, lmb, rmb, modal_open)
+            if spc == 1u8 { s.speed = cycle_speed_unit(s.speed, adv, false)
+changed = true }
+            else if spc == 2u8 { s.speed = cycle_speed_unit(s.speed, adv, true)
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(spr) { tip_simple(mut tip, "Ticks per operation (LMB/RMB)") }
+
+            // Row 3: Pri, # count, ExtractMode.
+            draw_text_dark("xn.it.pl", "Pri", wx + 3.0f32, wy + 38.0f32, 0x2222_22FFu32)
+            let pr_r: marrow.Rect = marrow.rect(wx + 21.0f32, wy + 35.0f32, 34.0f32, 13.0f32)
+            if !is_ext {
+                let pr_e: marrow.InputResult = draw_edit("xn.it.pri", "${s.priority}", "0", 7u32, pr_r, mut u)
+                if pr_e.changed {
+                    if parse_opt_i32(pr_e.value, -99999i32, 99999i32) is .Some(nv) {
+                        s.priority = if nv == OPT_NONE_I32 { 0i32 } else { nv }
+                        changed = true
+                    }
+                }
+                if !modal_open && pr_e.hovered { tip_simple(mut tip, "Insertion priority (higher first)") }
+            } else {
+                inset_well(pr_r, 0x6A6A_6AFFu32)
+            }
+            draw_text_dark("xn.it.cl", "#", wx + 59.0f32, wy + 38.0f32, 0x2222_22FFu32)
+            let cnt_r: marrow.Rect = marrow.rect(wx + 68.0f32, wy + 35.0f32, 38.0f32, 13.0f32)
+            let cnt_e: marrow.InputResult = draw_edit("xn.it.cnt", opt_i32_str(s.count), "", 8u32, cnt_r, mut u)
+            if cnt_e.changed {
+                if parse_opt_i32(cnt_e.value, 0i32, 1_000_000_000i32) is .Some(nv) { s.count = nv
+changed = true }
+            }
+            if !modal_open && cnt_e.hovered {
+                tip_simple(mut tip, if is_ext { "Keep at least this many items" } else { "Stop inserting above this count" })
+            }
+            if is_ext {
+                let emr: marrow.Rect = marrow.rect(wx + 110.0f32, wy + 35.0f32, 42.0f32, 13.0f32)
+                if px_btn("xn.it.em", ExtractMode.label(s.extract_mode), emr, true, false, 0u32, 0u32, lmb, rmb, modal_open) != 0u8 {
+                    s.extract_mode = ExtractMode.from_u8((ExtractMode.to_u8(s.extract_mode) + 1u8) % 3u8) ?? .First
+                    changed = true
+                }
+                if !modal_open && marrow.Ui.hit_test(emr) { tip_simple(mut tip, "Extract slot order") }
+            }
+
+            // Row 4: BL, Tag, Dmg, NBT, Filter Index.
+            let blr: marrow.Rect = marrow.rect(wx + 3.0f32, wy + 51.0f32, 23.0f32, 13.0f32)
+            if px_btn("xn.it.bl", "BL", blr, true, s.blacklist, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 { s.blacklist = !s.blacklist
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(blr) { tip_simple(mut tip, "Blacklist mode") }
+
+            let tgr: marrow.Rect = marrow.rect(wx + 28.0f32, wy + 51.0f32, 29.0f32, 13.0f32)
+            if px_btn("xn.it.tg", "Tag", tgr, true, s.tags_mode, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 { s.tags_mode = !s.tags_mode
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(tgr) { tip_simple(mut tip, "Match by item tags") }
+
+            let dmr: marrow.Rect = marrow.rect(wx + 59.0f32, wy + 51.0f32, 29.0f32, 13.0f32)
+            if px_btn("xn.it.dm", "Dmg", dmr, true, s.meta_mode, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 { s.meta_mode = !s.meta_mode
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(dmr) { tip_simple(mut tip, "Match damage / metadata") }
+
+            let nbr: marrow.Rect = marrow.rect(wx + 90.0f32, wy + 51.0f32, 29.0f32, 13.0f32)
+            if px_btn("xn.it.nb", "NBT", nbr, true, s.nbt_mode, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 { s.nbt_mode = !s.nbt_mode
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(nbr) { tip_simple(mut tip, "Match exact components (NBT)") }
+
+            let fi_lbl: str = if s.filter_index < 1i8 { "F:Off" } else { "F:${s.filter_index}" }
+            let fir: marrow.Rect = marrow.rect(wx + 122.0f32, wy + 51.0f32, 48.0f32, 13.0f32)
+            if px_btn("xn.it.fi", fi_lbl, fir, true, s.filter_index >= 1i8, 0u32, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.filter_index = if s.filter_index < 1i8 { 1i8 } else if s.filter_index >= 4i8 { -1i8 } else { s.filter_index + 1i8 }
+                changed = true
+            }
+            if !modal_open && marrow.Ui.hit_test(fir) { tip_simple(mut tip, "Controller Filter Module slot (1-4)") }
+
+            // 18 ghost filter slots (9x2).
+            for i in 0u64..ITEM_FILTER_SIZE {
+                let col: u64 = i % 9u64
+                let row: u64 = i / 9u64
+                let gr: marrow.Rect = marrow.rect(wx + 6.0f32 + col.to_f32() * 18.0f32, wy + 68.0f32 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+                let ga: u8 = draw_ghost_slot("xn.it.g.${i}", w.catalog, s.filters[i], gr, true, carrying, lmb, rmb, modal_open, mut tip)
+                if ga == 1u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: i.to_u8(), clear: false }) }
+                else if ga == 2u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: i.to_u8(), clear: true }) }
+            }
+            e.kind = .Item { s: s }
+        },
+        .Fluid { s: s0 } => {
+            let s: FluidConnSettings = s0
+            let is_ext: bool = s.mode == .Ext
+            let max_r: i32 = XNetConfig.max_fluid_rate(w.config, adv).to_i32()
+            let mbg: u32 = if is_ext { 0xB86B_24FFu32 } else { 0x2F7E_7EFFu32 }
+            if px_btn("xn.fl.m", InsExtMode.label(s.mode), marrow.rect(wx + 3.0f32, wy + 21.0f32, 38.0f32, 14.0f32), true, false, mbg, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.mode = if is_ext { .Ins } else { .Ext }
+                changed = true
+            }
+            let spr: marrow.Rect = marrow.rect(wx + 46.0f32, wy + 21.0f32, 42.0f32, 14.0f32)
+            let spc: u8 = px_btn("xn.fl.sp", "${s.speed.to_u32() * 10u32}t", spr, is_ext, false, 0u32, 0u32, lmb, rmb, modal_open)
+            if spc == 1u8 { s.speed = cycle_speed_unit(s.speed, adv, false)
+changed = true }
+            else if spc == 2u8 { s.speed = cycle_speed_unit(s.speed, adv, true)
+changed = true }
+            if !modal_open && marrow.Ui.hit_test(spr) { tip_simple(mut tip, "Ticks per operation (LMB/RMB)") }
+
+            draw_text_dark("xn.fl.pl", "Pri", wx + 3.0f32, wy + 43.0f32, 0x2222_22FFu32)
+            let pe: marrow.InputResult = draw_edit("xn.fl.pri", "${s.priority}", "0", 7u32, marrow.rect(wx + 32.0f32, wy + 40.0f32, 46.0f32, 14.0f32), mut u)
+            if pe.changed {
+                if parse_opt_i32(pe.value, -99999i32, 99999i32) is .Some(nv) { s.priority = if nv == OPT_NONE_I32 { 0i32 } else { nv }
+changed = true }
+            }
+
+            draw_text_dark("xn.fl.rl", "Rate", wx + 3.0f32, wy + 62.0f32, 0x2222_22FFu32)
+            let re: marrow.InputResult = draw_edit("xn.fl.rate", opt_i32_str(s.rate), "${max_r}", 8u32, marrow.rect(wx + 32.0f32, wy + 59.0f32, 48.0f32, 14.0f32), mut u)
+            if re.changed {
+                if parse_opt_i32(re.value, 0i32, max_r) is .Some(nv) { s.rate = nv
+changed = true }
+            }
+            if !modal_open && re.hovered { tip_simple(mut tip, "Fluid rate (max ${max_r} mB)") }
+
+            draw_text_dark("xn.fl.ml", if is_ext { "Min" } else { "Max" }, wx + 86.0f32, wy + 62.0f32, 0x2222_22FFu32)
+            let me: marrow.InputResult = draw_edit("xn.fl.mm", opt_i32_str(s.minmax), "", 9u32, marrow.rect(wx + 112.0f32, wy + 59.0f32, 54.0f32, 14.0f32), mut u)
+            if me.changed {
+                if parse_opt_i32(me.value, 0i32, 1_000_000_000i32) is .Some(nv) { s.minmax = nv
+changed = true }
+            }
+
+            draw_text_dark("xn.fl.fl", "Filter", wx + 3.0f32, wy + 84.0f32, 0x2222_22FFu32)
+            let ga: u8 = draw_ghost_slot("xn.fl.g", w.catalog, s.filter, marrow.rect(wx + 40.0f32, wy + 79.0f32, 18.0f32, 18.0f32), true, carrying, lmb, rmb, modal_open, mut tip)
+            if ga == 1u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: 0u8, clear: false }) }
+            else if ga == 2u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: 0u8, clear: true }) }
+            draw_text_sm("xn.fl.fh", "(bucket)", wx + 62.0f32, wy + 85.0f32, 0.85f32, 0x4040_40FFu32, false)
+            e.kind = .Fluid { s: s }
+        },
+        .Energy { s: s0 } => {
+            let s: EnergyConnSettings = s0
+            let is_ext: bool = s.mode == .Ext
+            let max_r: i32 = XNetConfig.max_rf_rate(w.config, adv).to_i32()
+            let mbg: u32 = if is_ext { 0xB86B_24FFu32 } else { 0x2F7E_7EFFu32 }
+            if px_btn("xn.en.m", InsExtMode.label(s.mode), marrow.rect(wx + 3.0f32, wy + 22.0f32, 42.0f32, 14.0f32), true, false, mbg, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.mode = if is_ext { .Ins } else { .Ext }
+                changed = true
+            }
+            draw_text_dark("xn.en.pl", "Pri", wx + 3.0f32, wy + 45.0f32, 0x2222_22FFu32)
+            let pe: marrow.InputResult = draw_edit("xn.en.pri", "${s.priority}", "0", 7u32, marrow.rect(wx + 32.0f32, wy + 42.0f32, 50.0f32, 14.0f32), mut u)
+            if pe.changed {
+                if parse_opt_i32(pe.value, -99999i32, 99999i32) is .Some(nv) { s.priority = if nv == OPT_NONE_I32 { 0i32 } else { nv }
+changed = true }
+            }
+            draw_text_dark("xn.en.rl", "Rate", wx + 3.0f32, wy + 66.0f32, 0x2222_22FFu32)
+            let re: marrow.InputResult = draw_edit("xn.en.rate", opt_i32_str(s.rate), "${max_r}", 9u32, marrow.rect(wx + 32.0f32, wy + 63.0f32, 52.0f32, 14.0f32), mut u)
+            if re.changed {
+                if parse_opt_i32(re.value, 0i32, max_r) is .Some(nv) { s.rate = nv
+changed = true }
+            }
+            if !modal_open && re.hovered { tip_simple(mut tip, "Max ${max_r} FE/t") }
+            draw_text_dark("xn.en.ml", if is_ext { "Min" } else { "Max" }, wx + 89.0f32, wy + 66.0f32, 0x2222_22FFu32)
+            let me: marrow.InputResult = draw_edit("xn.en.mm", opt_i32_str(s.minmax), "", 9u32, marrow.rect(wx + 114.0f32, wy + 63.0f32, 52.0f32, 14.0f32), mut u)
+            if me.changed {
+                if parse_opt_i32(me.value, 0i32, 1_000_000_000i32) is .Some(nv) { s.minmax = nv
+changed = true }
+            }
+            draw_text_sm("xn.en.mx", "Max rate: ${format_rf(max_r.to_i64())} FE/t", wx + 4.0f32, wy + 86.0f32, 0.9f32, 0x3838_38FFu32, false)
+            e.kind = .Energy { s: s }
+        },
+        .Logic { s: s0 } => {
+            let s: LogicConnSettings = s0
+            let is_sen: bool = s.mode == .Sensor
+            let mbg: u32 = if is_sen { 0x8F33_AAFFu32 } else { 0xA824_24FFu32 }
+            if px_btn("xn.lg.m", LogicMode.label(s.mode), marrow.rect(wx + 3.0f32, wy + 18.0f32, 52.0f32, 13.0f32), true, false, mbg, 0u32, lmb, rmb, modal_open) != 0u8 {
+                s.mode = if is_sen { .Output } else { .Sensor }
+                changed = true
+            }
+            if is_sen {
+                for i in 0u64..LOGIC_SENSORS {
+                    let ry: f32 = wy + 33.0f32 + i.to_f32() * 18.0f32
+                    let sn: RsSensor = s.sensors[i]
+                    let smc: u8 = px_btn("xn.lg.sm.${i}", SensorMode.label(sn.mode), marrow.rect(wx + 3.0f32, ry + 2.0f32, 38.0f32, 14.0f32), true, sn.mode != .Off, 0u32, 0u32, lmb, rmb, modal_open)
+                    if smc == 1u8 { sn.mode = SensorMode.from_u8((SensorMode.to_u8(sn.mode) + 1u8) % 5u8) ?? .Off
+changed = true }
+                    else if smc == 2u8 { sn.mode = SensorMode.from_u8((SensorMode.to_u8(sn.mode) + 4u8) % 5u8) ?? .Off
+changed = true }
+
+                    let opc: u8 = px_btn("xn.lg.op.${i}", Operator.code(sn.op), marrow.rect(wx + 43.0f32, ry + 2.0f32, 22.0f32, 14.0f32), true, false, 0u32, 0u32, lmb, rmb, modal_open)
+                    if opc == 1u8 { sn.op = Operator.from_u8((Operator.to_u8(sn.op) + 1u8) % 6u8) ?? .Equal
+changed = true }
+                    else if opc == 2u8 { sn.op = Operator.from_u8((Operator.to_u8(sn.op) + 5u8) % 6u8) ?? .Equal
+changed = true }
+
+                    let ae: marrow.InputResult = draw_edit("xn.lg.am.${i}", "${sn.amount}", "0", 9u32, marrow.rect(wx + 67.0f32, ry + 2.0f32, 50.0f32, 14.0f32), mut u)
+                    if ae.changed {
+                        if parse_opt_i32(ae.value, 0i32, 1_000_000_000i32) is .Some(nv) {
+                            sn.amount = if nv == OPT_NONE_I32 { 0i32 } else { nv }
+                            changed = true
+                        }
+                    }
+                    if draw_color_swatch(marrow.rect(wx + 120.0f32, ry + 2.0f32, 14.0f32, 14.0f32), sn.output_color, "Output color", shift, lmb, rmb, modal_open, mut tip) is .Some(nc) {
+                        sn.output_color = nc
+                        changed = true
+                    }
+                    let g_en: bool = sn.mode == .Item || sn.mode == .Fluid
+                    let ga: u8 = draw_ghost_slot("xn.lg.g.${i}", w.catalog, sn.filter, marrow.rect(wx + 138.0f32, ry, 18.0f32, 18.0f32), g_en, carrying, lmb, rmb, modal_open, mut tip)
+                    if ga == 1u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: i.to_u8(), clear: false }) }
+                    else if ga == 2u8 { push_c2s(mut u, sess, .SetConnGhost { channel: ch.to_u8(), sp: sp, slot: i.to_u8(), clear: true }) }
+                    s.sensors[i] = sn
+                }
+            } else {
+                let o: RsOutput = s.output
+                if adv {
+                    let lfc: u8 = px_btn("xn.lg.lf", LogicFilter.label(o.filter), marrow.rect(wx + 3.0f32, wy + 38.0f32, 64.0f32, 14.0f32), true, false, 0u32, 0u32, lmb, rmb, modal_open)
+                    if lfc == 1u8 { o.filter = LogicFilter.from_u8((LogicFilter.to_u8(o.filter) + 1u8) % 12u8) ?? .Direct
+changed = true }
+                    else if lfc == 2u8 { o.filter = LogicFilter.from_u8((LogicFilter.to_u8(o.filter) + 11u8) % 12u8) ?? .Direct
+changed = true }
+                } else {
+                    draw_text_dark("xn.lg.rl", "Redstone:", wx + 4.0f32, wy + 41.0f32, 0x2222_22FFu32)
+                }
+                if LogicFilter.uses_input1(o.filter) {
+                    if draw_color_swatch(marrow.rect(wx + 71.0f32, wy + 38.0f32, 14.0f32, 14.0f32), o.in1, "Input color 1", shift, lmb, rmb, modal_open, mut tip) is .Some(nc) {
+                        o.in1 = nc
+                        changed = true
+                    }
+                }
+                if adv && LogicFilter.uses_two_inputs(o.filter) {
+                    if draw_color_swatch(marrow.rect(wx + 88.0f32, wy + 38.0f32, 14.0f32, 14.0f32), o.in2, "Input color 2", shift, lmb, rmb, modal_open, mut tip) is .Some(nc) {
+                        o.in2 = nc
+                        changed = true
+                    }
+                }
+                draw_text_dark("xn.lg.ol", "RS", wx + 108.0f32, wy + 41.0f32, 0x2222_22FFu32)
+                let oe: marrow.InputResult = draw_edit("xn.lg.rso", "${o.redstone_out}", "0", 2u32, marrow.rect(wx + 125.0f32, wy + 38.0f32, 34.0f32, 14.0f32), mut u)
+                if oe.changed {
+                    if parse_opt_i32(oe.value, 0i32, 15i32) is .Some(nv) {
+                        o.redstone_out = if nv == OPT_NONE_I32 { 0u8 } else { nv.to_u8() }
+                        changed = true
+                    }
+                }
+                if !modal_open && oe.hovered { tip_simple(mut tip, "Redstone output (0-15)") }
+
+                if adv && o.filter == .Counter {
+                    draw_text_dark("xn.lg.cl", "Count", wx + 4.0f32, wy + 62.0f32, 0x2222_22FFu32)
+                    let ce: marrow.InputResult = draw_edit("xn.lg.cnt", "${o.counting_holder}", "0", 8u32, marrow.rect(wx + 42.0f32, wy + 59.0f32, 56.0f32, 14.0f32), mut u)
+                    if ce.changed {
+                        if parse_opt_i32(ce.value, 0i32, 1_000_000_000i32) is .Some(nv) { o.counting_holder = if nv == OPT_NONE_I32 { 0i32 } else { nv }
+changed = true }
+                    }
+                } else if adv && o.filter == .Timer {
+                    draw_text_dark("xn.lg.tl", "Ticks", wx + 4.0f32, wy + 62.0f32, 0x2222_22FFu32)
+                    let te: marrow.InputResult = draw_edit("xn.lg.tmr", "${o.ticks_holder}", "5", 8u32, marrow.rect(wx + 42.0f32, wy + 59.0f32, 56.0f32, 14.0f32), mut u)
+                    if te.changed {
+                        if parse_opt_i32(te.value, 5i32, 1_000_000_000i32) is .Some(nv) { o.ticks_holder = if nv == OPT_NONE_I32 { 5i32 } else { nv }
+changed = true }
+                    }
+                } else if adv && LogicFilter.supports_impulse(o.filter) {
+                    let plbl: str = if o.impulse { "Pulse: ON" } else { "Pulse: OFF" }
+                    if px_btn("xn.lg.imp", plbl, marrow.rect(wx + 3.0f32, wy + 59.0f32, 68.0f32, 14.0f32), true, o.impulse, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                        o.impulse = !o.impulse
+                        changed = true
+                    }
+                    draw_text_dark("xn.lg.dl", "Dur", wx + 76.0f32, wy + 62.0f32, 0x2222_22FFu32)
+                    let dr: marrow.Rect = marrow.rect(wx + 98.0f32, wy + 59.0f32, 48.0f32, 14.0f32)
+                    if o.impulse {
+                        let de: marrow.InputResult = draw_edit("xn.lg.dur", "${o.impulse_duration}", "1", 4u32, dr, mut u)
+                        if de.changed {
+                            if parse_opt_i32(de.value, 1i32, 9999i32) is .Some(nv) { o.impulse_duration = if nv == OPT_NONE_I32 { 1i32 } else { nv }
+changed = true }
+                        }
+                    } else {
+                        inset_well(dr, 0x6A6A_6AFFu32)
+                    }
+                }
+                s.output = o
+            }
+            e.kind = .Logic { s: s }
+        },
+    }
+
+    if changed {
+        push_c2s(mut u, sess, .UpdateConnector { channel: ch.to_u8(), sp: sp, entry: e })
+    }
+}
+
+priv fn draw_controller_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: XNetWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    now_tick: u64,
+    shift: bool,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let .Some(ci_u) = w.ctrl_by_pos.lookup(sess.pos) else { return }
+    let ci: u64 = ci_u.to_u64()
+    // Note: u.cached_blocks is refreshed on the server (open_player_session, on_net_c2s, on_server_tick)
+    // because WorldRead.port_info / container_info are server-hook-only in live runtime.
+
+    let pw: f32 = 368.0f32
+    let ph: f32 = 244.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.ctrl.excl", panel, true)
+
+    let modal_open: bool = !u.modal_text.is_empty()
+    let lmb: bool = u.lmb_edge
+    let rmb: bool = u.rmb_edge
+    let carrying: bool = !ItemStack.is_empty(inv.carried)
+
+    // Left Row 1: Search bar + 4 numbered Filter Module slots.
+    let sr: marrow.InputResult = draw_edit("xn.ctrl.search", u.search_text, "Search...", MAX_SEARCH_BYTES.to_u32(),
+        marrow.rect(left + 6.0f32, top + 7.0f32, 100.0f32, 15.0f32), mut u)
+    if sr.changed { u.search_text = sr.value }
+    if sr.right_clicked { u.search_text = "" }
+
+    for i in 0u64..CTRL_FILTER_SLOTS {
+        let fr: marrow.Rect = marrow.rect(left + 110.0f32 + i.to_f32() * 18.0f32, top + 6.0f32, 18.0f32, 18.0f32)
+        let st: ItemStack = w.controllers[ci].filter_slots[i]
+        let fl: u8 = if modal_open { marrow.SLOT_FLAG_IGNORED } else { 0u8 }
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "xn.ctrl.fm.${i}", make_item_view(w.catalog, st, true), fl, fr)
+        if ItemStack.is_empty(st) {
+            draw_text_sm("xn.ctrl.fml.${i}", "${i + 1u64}", fr.x + 6.0f32, fr.y + 5.0f32, 0.85f32, 0x6262_62FFu32, false)
+        }
+        if !modal_open {
+            if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                push_c2s(mut u, sess, .CtrlFilterSlot { slot: i.to_u8(), click: clk })
+            }
+            if !carrying && marrow.Ui.hit_test(fr) {
+                if !ItemStack.is_empty(st) { tip_item(mut tip, w.catalog, st.key) }
+                else { tip_simple(mut tip, "Filter Slot ${i + 1u64} (Filter Module)") }
+            }
+        }
+    }
+
+    // Left Row 2: Energy bar + 8 channel header buttons.
+    draw_energy_bar(marrow.rect(left + 6.0f32, top + 28.0f32, 40.0f32, 12.0f32),
+        w.controllers[ci].energy, w.config.controller_max_rf,
+        w.controllers[ci].out_of_rf && !XNetConfig.is_zero_fe_mode(w.config), mut tip)
+
+    for i in 0u64..MAX_CHANNELS {
+        let br: marrow.Rect = marrow.rect(left + 48.0f32 + i.to_f32() * 15.0f32, top + 26.0f32, 15.0f32, 16.0f32)
+        let ct: ChannelType = w.controllers[ci].channels[i].ch_type
+        let en: bool = w.controllers[ci].channels[i].enabled
+        let sel: bool = u.sel_channel == i.to_i32()
+        let bg: u32 = if ct == .None {
+            0u32
+        } else if en {
+            ChannelType.badge_rgba(ct)
+        } else {
+            0x5050_50FFu32
+        }
+        let tcol: u32 = if ct == .Energy && en { 0x1111_11FFu32 } else { 0xFFFF_FFFFu32 }
+        if px_btn("xn.ch.${i}", "${i + 1u64}", br, true, sel, bg, tcol, lmb, rmb, modal_open) == 1u8 {
+            u.sel_channel = i.to_i32()
+        }
+        if sel { frame_r(br, 0xFFFF_00FFu32) }
+        if !modal_open && marrow.Ui.hit_test(br) {
+            if ct == .None {
+                tip_simple(mut tip, "Edit channel ${i + 1u64}")
+            } else {
+                let st_s: str = if en { ChannelType.label(ct) } else { "${ChannelType.label(ct)} (disabled)" }
+                tip_two(mut tip, "Edit channel ${i + 1u64}", "Type: ${st_s}", 0xAAAAAAFFu32)
+            }
+        }
+    }
+
+    // Left Row 3: Recessed 8-channel connected-block matrix well + chunky scrollbar.
+    let well: marrow.Rect = marrow.rect(left + 6.0f32, top + 44.0f32, 163.0f32, 194.0f32)
+    let track: marrow.Rect = marrow.rect(left + 170.0f32, top + 44.0f32, 12.0f32, 194.0f32)
+    inset_well(well, 0x8B8B_8BFFu32)
+    let row_h: f32 = 18.0f32
+    let content_h: f32 = u.cached_blocks.len().to_f32() * row_h
+    u.ctrl_scroll = kit_vanilla.chunky_scrollbar(th, "xn.ctrl.sb", track, well, content_h, 192.0f32, row_h)
+
+    let inner: marrow.Rect = marrow.rect(well.x + 1.0f32, well.y + 1.0f32, well.w - 2.0f32, well.h - 2.0f32)
+    let q_low: str = ascii_lower(u.search_text.trim())
+    marrow.Ui.push_clip(inner)
+    let has_prev: bool = false
+    let prev_pos: Pos3 = pos3(0i32, 0i32, 0i32, 0i32)
+    for ri in 0u64..u.cached_blocks.len() {
+        let ry: f32 = kit_vanilla.snap_px(inner.y + ri.to_f32() * row_h - u.ctrl_scroll)
+        let sp: SidedPos = u.cached_blocks[ri].sided_pos
+        let same_pos: bool = has_prev && prev_pos == sp.pos
+        prev_pos = sp.pos
+        has_prev = true
+        if ry + row_h < inner.y || ry > inner.y + inner.h { continue }
+
+        let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, row_h)
+        let is_match: bool = !q_low.is_empty()
+            && (ascii_lower(u.cached_blocks[ri].block_name).contains(q_low)
+                || ascii_lower(u.cached_blocks[ri].conn_name).contains(q_low))
+        if is_match {
+            fill_r(rr, 0xDDEE_AAFFu32)
+        } else if u.sel_row == ri.to_i32() {
+            fill_r(rr, 0xA8BE_D8FFu32)
+        } else if (ri & 1u64) == 1u64 {
+            fill_r(rr, 0x8282_82FFu32)
+        }
+
+        let head_r: marrow.Rect = marrow.rect(left + 7.0f32, ry, 40.0f32, row_h)
+        if !same_pos && u.cached_blocks[ri].icon_hash != 0u64 {
+            let iv: marrow.ItemView = make_item_view(w.catalog, ItemStack.new(u.cached_blocks[ri].icon_hash, 0u32, 1i64), false)
+            marrow.Ui.item("xn.rb.${ri}", iv, marrow.rect(left + 8.0f32, ry + 1.0f32, 16.0f32, 16.0f32))
+        }
+        draw_text_dark("xn.rs.${ri}", face_letter(sp.side), left + 27.0f32, ry + 5.0f32, 0x1E1E_1EFFu32)
+        if u.cached_blocks[ri].advanced {
+            fill_r(marrow.rect(left + 39.0f32, ry + 3.0f32, 3.0f32, 3.0f32), 0x33DD_CCFFu32)
+        }
+        if !modal_open && marrow.Ui.hit_test(head_r) {
+            if !carrying {
+                tip.active = true
+                tip.title = u.cached_blocks[ri].block_name.clone()
+                tip.lines.clear()
+                tip.colors.clear()
+                tip.mod_name = ""
+                if !u.cached_blocks[ri].conn_name.is_empty() {
+                    tip.lines.push("Connector: ${u.cached_blocks[ri].conn_name}")
+                    tip.colors.push(0x55FF_55FFu32)
+                }
+                tip.lines.push("Pos: ${sp.pos.x}, ${sp.pos.y}, ${sp.pos.z} (${face_name_upper(sp.side)})")
+                tip.colors.push(0xCCCCCCFFu32)
+                if u.cached_blocks[ri].advanced {
+                    tip.lines.push("Advanced Connector")
+                    tip.colors.push(0x55FF_FFFFu32)
+                }
+                tip.lines.push("(double-click to highlight)")
+                tip.colors.push(0x9999_99FFu32)
+            }
+            if lmb {
+                if u.last_click_row == ri.to_i32() && now_tick <= u.last_click_tick + 10u64 {
+                    push_c2s(mut u, sess, .HighlightBlock { pos: sp.pos })
+                } else {
+                    u.last_click_row = ri.to_i32()
+                    u.last_click_tick = now_tick
+                    u.sel_row = ri.to_i32()
+                    u.sel_conn = sp
+                    u.has_sel_conn = true
+                }
+            }
+        }
+
+        let cid: u32 = u.cached_blocks[ri].consumer_id
+        let cside: u8 = u.cached_blocks[ri].conn_side
+        for ch in 0u64..MAX_CHANNELS {
+            let cr: marrow.Rect = marrow.rect(left + 48.0f32 + ch.to_f32() * 15.0f32, ry + 1.0f32, 14.0f32, 16.0f32)
+            let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+            let is_sel: bool = u.sel_channel == ch.to_i32() && u.has_sel_conn && u.sel_conn == sp
+            let hov: bool = !modal_open && marrow.Ui.hit_test(cr)
+            let cbg: u32 = if ct == .None { 0x7373_73FFu32 } else if hov { 0xB5B5_B5FFu32 } else { 0x9E9E_9EFFu32 }
+            fill_r(cr, cbg)
+            frame_r(cr, if is_sel { 0xFFFF_00FFu32 } else if hov { 0xFFFF_FFFFu32 } else { 0x4A4A_4AFFu32 })
+            if ct != .None {
+                if ChannelInfo.find_conn(w.controllers[ci].channels[ch], cid, cside) is .Some(ei) {
+                    draw_cell_badge(cr, w.controllers[ci].channels[ch].connectors[ei])
+                }
+            }
+            if hov && lmb {
+                u.sel_channel = ch.to_i32()
+                u.sel_row = ri.to_i32()
+                u.sel_conn = sp
+                u.has_sel_conn = true
+            }
+        }
+    }
+    // Active channel column translucent cyan wash (matching upstream 0x33aaffff).
+    if u.sel_channel >= 0i32 && u.sel_channel < 8i32 {
+        let cx: f32 = left + 48.0f32 + u.sel_channel.to_f32() * 15.0f32
+        fill_r(marrow.rect(cx, inner.y, 14.0f32, inner.h), 0xAAFF_FF28u32)
+    }
+    if w.controllers[ci].error {
+        let eb: marrow.Rect = marrow.rect(inner.x + 2.0f32, inner.y + inner.h - 16.0f32, inner.w - 4.0f32, 14.0f32)
+        fill_r(eb, 0x9911_11EEu32)
+        frame_r(eb, 0xFF55_55FFu32)
+        draw_text_sm("xn.ctrl.err", "Too many controllers!", eb.x + 12.0f32, eb.y + 3.0f32, 0.9f32, 0xFFFF_FFFFu32, true)
+    }
+    marrow.Ui.pop_clip()
+
+    // Right Top: Channel Editor well (188, 6, 174, 40).
+    let cw: marrow.Rect = marrow.rect(left + 188.0f32, top + 6.0f32, 174.0f32, 40.0f32)
+    inset_well(cw, 0xA0A0_A0FFu32)
+    if u.sel_channel < 0i32 || u.sel_channel >= 8i32 {
+        draw_text_dark("xn.che.hint", "Select channel 1-8", cw.x + 36.0f32, cw.y + 16.0f32, 0x4040_40FFu32)
+    } else {
+        let ch: u64 = u.sel_channel.to_u64()
+        let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+        if ct == .None {
+            let tr: marrow.Rect = marrow.rect(cw.x + 4.0f32, cw.y + 4.0f32, 96.0f32, 14.0f32)
+            let tbg: u32 = ChannelType.badge_rgba(u.create_type)
+            let tc: u32 = if u.create_type == .Energy { 0x1111_11FFu32 } else { 0xFFFF_FFFFu32 }
+            let clk: u8 = px_btn("xn.che.ty", ChannelType.label(u.create_type), tr, true, false, tbg, tc, lmb, rmb, modal_open)
+            if clk == 1u8 {
+                let nx: u8 = (ChannelType.to_u8(u.create_type) % 4u8) + 1u8
+                u.create_type = ChannelType.from_u8(nx) ?? .Item
+            } else if clk == 2u8 {
+                let cur: u8 = ChannelType.to_u8(u.create_type)
+                let pv: u8 = if cur <= 1u8 { 4u8 } else { cur - 1u8 }
+                u.create_type = ChannelType.from_u8(pv) ?? .Item
+            }
+            if px_btn("xn.che.cr", "Create", marrow.rect(cw.x + 104.0f32, cw.y + 4.0f32, 66.0f32, 14.0f32), true, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                push_c2s(mut u, sess, .CreateChannel { channel: ch.to_u8(), ch_type: u.create_type })
+            }
+            let pr: marrow.Rect = marrow.rect(cw.x + 104.0f32, cw.y + 21.0f32, 66.0f32, 14.0f32)
+            if px_btn("xn.che.ps", "Paste", pr, true, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                ui_trigger_paste_channel(mut u, sess, w.config)
+            }
+            if !modal_open && marrow.Ui.hit_test(pr) { tip_simple(mut tip, "Create channel from clipboard") }
+            draw_text_sm("xn.che.cn", "Channel ${ch + 1u64} (empty)", cw.x + 6.0f32, cw.y + 24.0f32, 0.85f32, 0x3838_38FFu32, false)
+        } else {
+            let en: bool = w.controllers[ci].channels[ch].enabled
+            let mode: ChannelMode = w.controllers[ci].channels[ch].mode
+            let cname: str = w.controllers[ci].channels[ch].name.clone()
+            draw_text_dark("xn.che.lbl", "Ch ${ch + 1u64}", cw.x + 4.0f32, cw.y + 7.0f32, 0x1E1E_1EFFu32)
+            let enr: marrow.Rect = marrow.rect(cw.x + 30.0f32, cw.y + 4.0f32, 14.0f32, 14.0f32)
+            if px_btn("xn.che.en", if en { "v" } else { "" }, enr, true, en, if en { 0x2D88_2DFFu32 } else { 0u32 }, 0u32, lmb, rmb, modal_open) == 1u8 {
+                push_c2s(mut u, sess, .UpdateChannel { channel: ch.to_u8(), enabled: !en, mode: mode, name: cname.clone() })
+            }
+            if !modal_open && marrow.Ui.hit_test(enr) { tip_simple(mut tip, "Enable processing on this channel") }
+
+            let nr: marrow.InputResult = draw_edit("xn.che.nm", cname, "Channel name", MAX_NAME_BYTES.to_u32(),
+                marrow.rect(cw.x + 47.0f32, cw.y + 4.0f32, 108.0f32, 14.0f32), mut u)
+            if nr.changed {
+                push_c2s(mut u, sess, .UpdateChannel { channel: ch.to_u8(), enabled: en, mode: mode, name: nr.value })
+            }
+            let rmr: marrow.Rect = marrow.rect(cw.x + 159.0f32, cw.y + 4.0f32, 12.0f32, 14.0f32)
+            if px_btn("xn.che.rm", "x", rmr, true, false, 0x8F2D_2DFFu32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                u.modal_text = "Really remove channel ${ch + 1u64}?"
+                u.modal_is_error = true
+                u.modal_confirm_rm_ch = ch.to_i32()
+            }
+            if !modal_open && marrow.Ui.hit_test(rmr) { tip_simple(mut tip, "Remove this channel") }
+
+            if ct == .Item || ct == .Fluid {
+                let mr: marrow.Rect = marrow.rect(cw.x + 4.0f32, cw.y + 22.0f32, 76.0f32, 14.0f32)
+                if px_btn("xn.che.md", ChannelMode.label(mode), mr, true, false, 0u32, 0u32, lmb, rmb, modal_open) != 0u8 {
+                    let nm: ChannelMode = if mode == .Priority { .RoundRobin } else { .Priority }
+                    push_c2s(mut u, sess, .UpdateChannel { channel: ch.to_u8(), enabled: en, mode: nm, name: cname.clone() })
+                }
+                if !modal_open && marrow.Ui.hit_test(mr) { tip_simple(mut tip, "Distribution mode: ${ChannelMode.label(mode)}") }
+            } else {
+                draw_text_dark("xn.che.tl", ChannelType.label(ct), cw.x + 4.0f32, cw.y + 25.0f32, 0x2222_22FFu32)
+                if ct == .Logic {
+                    let cm: u16 = w.controllers[ci].channels[ch].colors
+                    for cidx in 1u8..16u8 {
+                        let on: bool = (cm & (1u16 << cidx.to_u16())) != 0u16
+                        let dx: f32 = cw.x + 38.0f32 + (cidx - 1u8).to_f32() * 4.0f32
+                        fill_r(marrow.rect(dx, cw.y + 26.0f32, 3.0f32, 6.0f32), if on { logic_color_rgba(cidx) } else { 0x5555_55FFu32 })
+                    }
+                }
+            }
+
+            let can_cc: bool = if u.has_sel_conn {
+                let cp: Pos3 = Pos3.step(u.sel_conn.pos, u.sel_conn.side)
+                match w.cable_by_pos.lookup(cp) {
+                    .Some(ki) => ChannelInfo.find_conn(w.controllers[ci].channels[ch], w.cables[ki.to_u64()].consumer_id, face_opposite(u.sel_conn.side)).is_some(),
+                    .None => false,
+                }
+            } else { false }
+            let ccr: marrow.Rect = marrow.rect(cw.x + 116.0f32, cw.y + 22.0f32, 26.0f32, 14.0f32)
+            if px_btn("xn.che.cc", "CC", ccr, can_cc, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                push_c2s(mut u, sess, .CopyConnector { channel: ch.to_u8(), sp: u.sel_conn })
+            }
+            if !modal_open && marrow.Ui.hit_test(ccr) { tip_simple(mut tip, "Copy connector (Ctrl+C)") }
+
+            let cchr: marrow.Rect = marrow.rect(cw.x + 145.0f32, cw.y + 22.0f32, 26.0f32, 14.0f32)
+            if px_btn("xn.che.cch", "C", cchr, true, false, 0u32, 0u32, lmb, rmb, modal_open) == 1u8 {
+                push_c2s(mut u, sess, .CopyChannel { channel: ch.to_u8() })
+            }
+            if !modal_open && marrow.Ui.hit_test(cchr) { tip_simple(mut tip, "Copy whole channel") }
+        }
+    }
+
+    // Right Mid: Connector Editor well (188, 49, 174, 108).
+    inset_well(marrow.rect(left + 188.0f32, top + 49.0f32, 174.0f32, 108.0f32), 0xA0A0_A0FFu32)
+    if u.sel_channel >= 0i32 && u.sel_channel < 8i32 {
+        draw_connector_editor(w, ci, u.sel_channel.to_u64(), sess, inv, left, top, shift, modal_open, mut u, mut tip)
+    } else {
+        draw_text_dark("xn.ce.none", "Select a channel first", left + 220.0f32, top + 97.0f32, 0x4040_40FFu32)
+    }
+
+    // Right Bottom: Player Inventory (194, 161).
+    draw_player_inv(th, w.catalog, sess, inv, left + 194.0f32, top + 161.0f32, modal_open, mut u, mut tip)
+
+    // Modal confirm/error dialog.
+    if modal_open {
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
+        let mw: f32 = 220.0f32
+        let mh: f32 = 52.0f32
+        let mx: f32 = kit_vanilla.snap_px(left + (pw - mw) * 0.5f32)
+        let my: f32 = kit_vanilla.snap_px(top + (ph - mh) * 0.5f32)
+        let mr: marrow.Rect = marrow.rect(mx, my, mw, mh)
+        marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, mr, 1.0f32, false, 0xFFFF_FFFFu32)
+        let col: u32 = if u.modal_is_error { 0x9911_11FFu32 } else { 0x1166_11FFu32 }
+        draw_text_dark("xn.mod.t", u.modal_text, mx + 10.0f32, my + 12.0f32, col)
+        if u.modal_confirm_rm_ch >= 0i32 {
+            if px_btn("xn.mod.no", "Cancel", marrow.rect(mx + 34.0f32, my + 29.0f32, 68.0f32, 16.0f32), true, false, 0u32, 0u32, lmb, rmb, false) == 1u8 {
+                u.modal_text = ""
+                u.modal_confirm_rm_ch = -1i32
+            }
+            if px_btn("xn.mod.ok", "OK", marrow.rect(mx + 118.0f32, my + 29.0f32, 68.0f32, 16.0f32), true, false, 0x8F2D_2DFFu32, 0u32, lmb, rmb, false) == 1u8 {
+                let rch: u8 = u.modal_confirm_rm_ch.to_u8()
+                push_c2s(mut u, sess, .RemoveChannel { channel: rch })
+                u.modal_text = ""
+                u.modal_confirm_rm_ch = -1i32
+            }
+        } else {
+            if px_btn("xn.mod.ok", "OK", marrow.rect(mx + 76.0f32, my + 29.0f32, 68.0f32, 16.0f32), true, false, 0u32, 0u32, lmb, rmb, false) == 1u8 {
+                u.modal_text = ""
+            }
+        }
+        marrow.Ui.pop_layer()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. GuiRouter (340 x 236)
+// ---------------------------------------------------------------------------
+
+priv fn draw_router_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: XNetWorld,
+    sess: PlayerSession,
+    vw: f32,
+    vh: f32,
+    now_tick: u64,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui } {
+    let .Some(ri_u) = w.router_by_pos.lookup(sess.pos) else { return }
+    let ri: u64 = ri_u.to_u64()
+    if u.rtr_refresh_rev != w.rev || now_tick >= u.rtr_refresh_tick + 20u64 {
+        let loc: Vec<RouterChannelView> = Vec.new<RouterChannelView>()
+        collect_router_local_channels(w, ri, false, false, "", .None, mut loc)
+        u.rtr_local = move loc
+        u.rtr_remote = collect_router_remote_channels(w, ri)
+        u.rtr_refresh_rev = w.rev
+        u.rtr_refresh_tick = now_tick
+    }
+
+    let pw: f32 = 340.0f32
+    let ph: f32 = 236.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.rtr.excl", panel, true)
+
+    draw_text_dark("xn.rtr.lh", "Local Channels", left + 8.0f32, top + 8.0f32, 0x223A_7AFFu32)
+    draw_text_dark("xn.rtr.rh", "Remote Channels", left + 174.0f32, top + 8.0f32, 0x223A_7AFFu32)
+    let cnt_col: u32 = if w.routers[ri].error { 0xAA11_11FFu32 } else { 0x4040_40FFu32 }
+    draw_text_sm("xn.rtr.cnt", "${w.routers[ri].channel_count}/${w.config.max_published_channels}", left + 292.0f32, top + 9.0f32, 0.9f32, cnt_col, false)
+
+    let row_h: f32 = 40.0f32
+    // Local well.
+    let lw: marrow.Rect = marrow.rect(left + 6.0f32, top + 24.0f32, 148.0f32, 204.0f32)
+    let lt: marrow.Rect = marrow.rect(left + 155.0f32, top + 24.0f32, 10.0f32, 204.0f32)
+    inset_well(lw, 0x8B8B_8BFFu32)
+    u.rtr_local_scroll = kit_vanilla.chunky_scrollbar(th, "xn.rtr.lsb", lt, lw, u.rtr_local.len().to_f32() * row_h, 202.0f32, row_h)
+    let li: marrow.Rect = marrow.rect(lw.x + 1.0f32, lw.y + 1.0f32, lw.w - 2.0f32, lw.h - 2.0f32)
+    marrow.Ui.push_clip(li)
+    for i in 0u64..u.rtr_local.len() {
+        let ry: f32 = kit_vanilla.snap_px(li.y + i.to_f32() * row_h - u.rtr_local_scroll)
+        if ry + row_h < li.y || ry > li.y + li.h { continue }
+        fill_r(marrow.rect(li.x, ry, li.w, row_h - 1.0f32), if (i & 1u64) == 0u64 { 0x9A9A_9AFFu32 } else { 0x9090_90FFu32 })
+        fill_r(marrow.rect(li.x, ry + row_h - 1.0f32, li.w, 1.0f32), 0x6666_66FFu32)
+        let cp: Pos3 = u.rtr_local[i].controller_pos
+        let idx: u8 = u.rtr_local[i].index
+        let ct: ChannelType = u.rtr_local[i].ch_type
+        fill_r(marrow.rect(li.x + 2.0f32, ry + 3.0f32, 3.0f32, 33.0f32), ChannelType.badge_rgba(ct))
+        draw_text_sm("xn.rl.n.${i}", u.rtr_local[i].channel_name, li.x + 8.0f32, ry + 4.0f32, 0.9f32, 0x1A1A_1AFFu32, false)
+        let er: marrow.InputResult = draw_edit("xn.rl.p.${i}", u.rtr_local[i].published_name, "publish...", MAX_NAME_BYTES.to_u32(),
+            marrow.rect(li.x + 8.0f32, ry + 14.0f32, 134.0f32, 13.0f32), mut u)
+        if er.changed {
+            push_c2s(mut u, sess, .RouterSetPublish { ctrl_pos: cp, channel: idx, name: er.value })
+        }
+        draw_text_sm("xn.rl.m.${i}", "#${idx.to_u32() + 1u32} ${ChannelType.label(ct)} (${cp.x},${cp.y},${cp.z})", li.x + 8.0f32, ry + 29.0f32, 0.75f32, 0x3030_30FFu32, false)
+    }
+    marrow.Ui.pop_clip()
+
+    // Remote well.
+    let rw: marrow.Rect = marrow.rect(left + 172.0f32, top + 24.0f32, 150.0f32, 204.0f32)
+    let rt: marrow.Rect = marrow.rect(left + 323.0f32, top + 24.0f32, 10.0f32, 204.0f32)
+    inset_well(rw, 0x8B8B_8BFFu32)
+    u.rtr_remote_scroll = kit_vanilla.chunky_scrollbar(th, "xn.rtr.rsb", rt, rw, u.rtr_remote.len().to_f32() * row_h, 202.0f32, row_h)
+    let ri_rect: marrow.Rect = marrow.rect(rw.x + 1.0f32, rw.y + 1.0f32, rw.w - 2.0f32, rw.h - 2.0f32)
+    marrow.Ui.push_clip(ri_rect)
+    for i in 0u64..u.rtr_remote.len() {
+        let ry: f32 = kit_vanilla.snap_px(ri_rect.y + i.to_f32() * row_h - u.rtr_remote_scroll)
+        if ry + row_h < ri_rect.y || ry > ri_rect.y + ri_rect.h { continue }
+        fill_r(marrow.rect(ri_rect.x, ry, ri_rect.w, row_h - 1.0f32), if (i & 1u64) == 0u64 { 0x9A9A_9AFFu32 } else { 0x9090_90FFu32 })
+        fill_r(marrow.rect(ri_rect.x, ry + row_h - 1.0f32, ri_rect.w, 1.0f32), 0x6666_66FFu32)
+        let cp: Pos3 = u.rtr_remote[i].controller_pos
+        let idx: u8 = u.rtr_remote[i].index
+        let ct: ChannelType = u.rtr_remote[i].ch_type
+        fill_r(marrow.rect(ri_rect.x + 2.0f32, ry + 3.0f32, 3.0f32, 33.0f32), ChannelType.badge_rgba(ct))
+        draw_text_sm("xn.rr.p.${i}", u.rtr_remote[i].published_name, ri_rect.x + 8.0f32, ry + 4.0f32, 0.95f32, 0x1155_11FFu32, false)
+        if u.rtr_remote[i].wireless {
+            let wr_b: marrow.Rect = marrow.rect(ri_rect.x + ri_rect.w - 18.0f32, ry + 3.0f32, 14.0f32, 10.0f32)
+            fill_r(wr_b, 0x3333_33FFu32)
+            draw_text_sm("xn.rr.w.${i}", "W", wr_b.x + 4.0f32, wr_b.y + 1.0f32, 0.8f32, 0xFFDD_33FFu32, false)
+            if marrow.Ui.hit_test(wr_b) { tip_simple(mut tip, "Wireless channel") }
+        }
+        draw_text_sm("xn.rr.n.${i}", "Ch: ${u.rtr_remote[i].channel_name}", ri_rect.x + 8.0f32, ry + 16.0f32, 0.85f32, 0x2222_22FFu32, false)
+        draw_text_sm("xn.rr.m.${i}", "#${idx.to_u32() + 1u32} ${ChannelType.label(ct)} (${cp.x},${cp.y},${cp.z})", ri_rect.x + 8.0f32, ry + 28.0f32, 0.75f32, 0x3030_30FFu32, false)
+    }
+    marrow.Ui.pop_clip()
+}
+
+// ---------------------------------------------------------------------------
+// 3. GuiWirelessRouter (216 x 88)
+// ---------------------------------------------------------------------------
+
+priv fn draw_wireless_screen(
+    w: XNetWorld,
+    sess: PlayerSession,
+    vw: f32,
+    vh: f32,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui } {
+    let .Some(wi_u) = w.wr_by_pos.lookup(sess.pos) else { return }
+    let wi: u64 = wi_u.to_u64()
+    let pw: f32 = 216.0f32
+    let ph: f32 = 88.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.wr.excl", panel, true)
+
+    draw_text_dark("xn.wr.t", "Wireless Router", left + 8.0f32, top + 7.0f32, 0x3030_30FFu32)
+    let pa: bool = w.wireless_routers[wi].public_access
+    let lbl: str = if pa { "Make public: [ON]" } else { "Make public: [OFF]" }
+    let br: marrow.Rect = marrow.rect(left + 8.0f32, top + 22.0f32, 200.0f32, 18.0f32)
+    if px_btn("xn.wr.pub", lbl, br, true, pa, if pa { 0x2D7D_3AFFu32 } else { 0u32 }, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        push_c2s(mut u, sess, .WirelessSetPublic { public_access: !pa })
+    }
+    if marrow.Ui.hit_test(br) {
+        tip_simple(mut tip, "If enabled, channels are publicly available")
+    }
+
+    let tier: AntennaTier = w.wireless_routers[wi].tier
+    let tcol: u32 = if tier == .Invalid { 0xAA11_11FFu32 } else { 0x1E5E_1EFFu32 }
+    draw_text_sm("xn.wr.tier", AntennaTier.label(tier), left + 8.0f32, top + 46.0f32, 0.9f32, tcol, false)
+    if tier != .Invalid {
+        let cost: i64 = XNetConfig.wireless_rf_for_tier(w.config, tier)
+        let rs: str = if tier == .TierInf { "Range: Inf" } else { "Range: ${w.wireless_routers[wi].range}" }
+        draw_text_sm("xn.wr.rng", "${rs} | ${cost} FE/ch", left + 8.0f32, top + 57.0f32, 0.85f32, 0x4040_40FFu32, false)
+    }
+    draw_energy_bar(marrow.rect(left + 8.0f32, top + 69.0f32, 200.0f32, 11.0f32),
+        w.wireless_routers[wi].energy, w.config.wireless_router_max_rf, false, mut tip)
+}
+
+// ---------------------------------------------------------------------------
+// 4. GuiConnector (236 x 80)
+// ---------------------------------------------------------------------------
+
+priv fn draw_connector_screen(
+    w: XNetWorld,
+    sess: PlayerSession,
+    vw: f32,
+    vh: f32,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let .Some(ki_u) = w.cable_by_pos.lookup(sess.pos) else { return }
+    let ki: u64 = ki_u.to_u64()
+    let pw: f32 = 236.0f32
+    let ph: f32 = 80.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.con.excl", panel, true)
+
+    draw_text_dark("xn.con.nl", "Name:", left + 8.0f32, top + 12.0f32, 0x3030_30FFu32)
+    let nr: marrow.InputResult = draw_edit("xn.con.nm", w.cables[ki].name, "Connector name", MAX_NAME_BYTES.to_u32(),
+        marrow.rect(left + 44.0f32, top + 9.0f32, 182.0f32, 15.0f32), mut u)
+    if nr.changed {
+        push_c2s(mut u, sess, .ConnectorSetName { name: nr.value })
+    }
+    if nr.hovered { tip_simple(mut tip, "Set the name of this connector") }
+
+    draw_text_dark("xn.con.dl", "Directions:", left + 8.0f32, top + 44.0f32, 0x3030_30FFu32)
+    let cpos: Pos3 = w.cables[ki].pos
+    for f in 0u8..6u8 {
+        let fx: f32 = left + 76.0f32 + f.to_f32() * 25.0f32
+        let nb: Pos3 = Pos3.step(cpos, f)
+        let ih: u64 = live_block_icon_hash(nb)
+        let ir: marrow.Rect = marrow.rect(fx + 2.0f32, top + 30.0f32, 18.0f32, 18.0f32)
+        inset_well(ir, 0x8B8B_8BFFu32)
+        if ih != 0u64 {
+            let iv: marrow.ItemView = make_item_view(w.catalog, ItemStack.new(ih, 0u32, 1i64), false)
+            marrow.Ui.item("xn.con.ic.${f}", iv, marrow.rect(ir.x + 1.0f32, ir.y + 1.0f32, 16.0f32, 16.0f32))
+        }
+        let en: bool = CableNode.is_side_enabled(w.cables[ki], f)
+        let br: marrow.Rect = marrow.rect(fx + 2.0f32, top + 51.0f32, 18.0f32, 16.0f32)
+        if px_btn("xn.con.d.${f}", face_letter(f), br, true, en, if en { 0x3C7A_4AFFu32 } else { 0u32 }, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+            push_c2s(mut u, sess, .ConnectorSetSide { face: f, enabled: !en })
+        }
+        if marrow.Ui.hit_test(br) {
+            let es: str = if en { "Enabled" } else { "Disabled" }
+            tip_simple(mut tip, "${face_name_upper(f)}: ${es}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GuiFilterModule (248 x 204)
+// ---------------------------------------------------------------------------
+
+priv fn draw_filter_module_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: XNetWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    mut u: XnUiState,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead } {
+    if sess.locked_slot.to_u64() >= PLAYER_INV_SLOTS { return }
+    let held: ItemStack = inv.slots[sess.locked_slot.to_u64()]
+    let fm: FilterModuleData = lookup_filter_module_live(w.components, held.key.meta_id)
+    let pw: f32 = 248.0f32
+    let ph: f32 = 204.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.fm.excl", panel, true)
+
+    draw_text_dark("xn.fm.t", "Filter Module", left + 8.0f32, top + 6.0f32, 0x3030_30FFu32)
+    let carrying: bool = !ItemStack.is_empty(inv.carried)
+    // 30 ghost slots (6 cols x 5 rows = 108 x 90).
+    for i in 0u64..FILTER_MODULE_SLOTS {
+        let col: u64 = i % 6u64
+        let row: u64 = i / 6u64
+        let gr: marrow.Rect = marrow.rect(left + 8.0f32 + col.to_f32() * 18.0f32, top + 18.0f32 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        let ga: u8 = draw_ghost_slot("xn.fm.g.${i}", w.catalog, fm.slots[i], gr, true, carrying, u.lmb_edge, u.rmb_edge, false, mut tip)
+        if ga == 1u8 { push_c2s(mut u, sess, .FilterModGhost { slot: i.to_u8(), clear: false }) }
+        else if ga == 2u8 { push_c2s(mut u, sess, .FilterModGhost { slot: i.to_u8(), clear: true }) }
+    }
+
+    // Right side: 4 toggles + tag input + tag list.
+    let rx: f32 = left + 122.0f32
+    let bl: bool = fm.blacklist
+    let dm: bool = fm.damage
+    let cp: bool = fm.components
+    let md: bool = fm.mod_mode
+    if px_btn("xn.fm.bl", if bl { "BL:ON" } else { "BL:OFF" }, marrow.rect(rx, top + 18.0f32, 57.0f32, 14.0f32), true, bl, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        push_c2s(mut u, sess, .FilterModFlags { blacklist: !bl, damage: dm, components: cp, mod_mode: md })
+    }
+    if px_btn("xn.fm.dm", if dm { "Dmg:ON" } else { "Dmg:OFF" }, marrow.rect(rx + 61.0f32, top + 18.0f32, 57.0f32, 14.0f32), true, dm, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        push_c2s(mut u, sess, .FilterModFlags { blacklist: bl, damage: !dm, components: cp, mod_mode: md })
+    }
+    if px_btn("xn.fm.cp", if cp { "NBT:ON" } else { "NBT:OFF" }, marrow.rect(rx, top + 34.0f32, 57.0f32, 14.0f32), true, cp, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        push_c2s(mut u, sess, .FilterModFlags { blacklist: bl, damage: dm, components: !cp, mod_mode: md })
+    }
+    if px_btn("xn.fm.md", if md { "Mod:ON" } else { "Mod:OFF" }, marrow.rect(rx + 61.0f32, top + 34.0f32, 57.0f32, 14.0f32), true, md, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        push_c2s(mut u, sess, .FilterModFlags { blacklist: bl, damage: dm, components: cp, mod_mode: !md })
+    }
+    let tr: marrow.InputResult = draw_edit("xn.fm.ti", u.fm_tag_input, "c:ingots/iron", MAX_ID_BYTES.to_u32(),
+        marrow.rect(rx, top + 52.0f32, 94.0f32, 14.0f32), mut u)
+    if tr.changed { u.fm_tag_input = tr.value }
+    let add_clk: bool = px_btn("xn.fm.ta", "+", marrow.rect(rx + 97.0f32, top + 52.0f32, 21.0f32, 14.0f32), true, false, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8
+    if (add_clk || tr.submitted) && !u.fm_tag_input.trim().is_empty() {
+        push_c2s(mut u, sess, .FilterModTag { add: true, tag: u.fm_tag_input.trim() })
+        u.fm_tag_input = ""
+    }
+    let tw: marrow.Rect = marrow.rect(rx, top + 69.0f32, 118.0f32, 39.0f32)
+    inset_well(tw, 0x8B8B_8BFFu32)
+    marrow.Ui.push_clip(marrow.rect(tw.x + 1.0f32, tw.y + 1.0f32, tw.w - 2.0f32, tw.h - 2.0f32))
+    for i in 0u64..fm.tags.len() {
+        let ry: f32 = tw.y + 2.0f32 + i.to_f32() * 12.0f32
+        if ry > tw.y + tw.h { break }
+        draw_text_sm("xn.fm.tg.${i}", fm.tags[i], tw.x + 3.0f32, ry + 1.0f32, 0.75f32, 0x1A1A_1AFFu32, false)
+        if px_btn("xn.fm.tr.${i}", "x", marrow.rect(tw.x + tw.w - 13.0f32, ry, 10.0f32, 10.0f32), true, false, 0x8F2D_2DFFu32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+            push_c2s(mut u, sess, .FilterModTag { add: false, tag: fm.tags[i].clone() })
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    draw_player_inv(th, w.catalog, sess, inv, left + 43.0f32, top + 120.0f32, false, mut u, mut tip)
+}
+
+// ---------------------------------------------------------------------------
+// 6. GuiConfig (308 x 236, local screen via Mod Menu OPEN_CONFIG or /xnet config)
+// ---------------------------------------------------------------------------
+
+priv fn cfg_label(i: u64) -> str {
+    match i {
+        0u64 => "controllerMaxRF",
+        1u64 => "controllerRfPerTick",
+        2u64 => "wirelessRouterMaxRF",
+        3u64 => "wirelessRouterRfPerTick",
+        4u64 => "wireless1RfPerChannel",
+        5u64 => "wireless2RfPerChannel",
+        6u64 => "wirelessInfRfPerChannel",
+        7u64 => "maxRfConnector",
+        8u64 => "maxRfAdvancedConnector",
+        9u64 => "maxRfRateNormal",
+        10u64 => "maxRfRateAdvanced",
+        11u64 => "maxFluidRateNormal",
+        12u64 => "maxFluidRateAdvanced",
+        13u64 => "maxPublishedChannels",
+        14u64 => "controllerMaxPaste",
+        15u64 => "controllerRFPerTick",
+        16u64 => "controllerChannelRFT",
+        17u64 => "controllerOperationRFT",
+        18u64 => "antennaTier1Range",
+        _ => "antennaTier2Range",
+    }
+}
+
+/// Initializes `GuiConfig` draft fields from `cfg`.
+pub fn ui_load_cfg_draft(mut u: XnUiState, cfg: XNetConfig) {
+    let vals: [i64; 20] = pack_config_vals(cfg)
+    u.cfg_texts.clear()
+    for i in 0u64..20u64 {
+        u.cfg_texts.push("${vals[i]}")
+    }
+    u.cfg_show_non_facaded = cfg.show_non_facaded_while_sneaking
+    u.cfg_unsided = XNetConfig.unsided_csv(cfg)
+    u.cfg_init = true
+}
+
+/// Builds a clamped `XNetConfig` from `u`'s draft fields.
+pub fn ui_build_cfg_from_draft(u: XnUiState, base: XNetConfig) -> XNetConfig {
+    let out: XNetConfig = XNetConfig.clone_cfg(base)
+    let vals: [i64; 20] = pack_config_vals(base)
+    for i in 0u64..20u64 {
+        if i < u.cfg_texts.len() {
+            if parse_i64_strict(u.cfg_texts[i]) is .Some(v) {
+                vals[i] = v
+            }
+        }
+    }
+    apply_config_vals(mut out, vals, u.cfg_show_non_facaded, u.cfg_unsided)
+    out
+}
+
+priv fn draw_config_screen(
+    th: kit_vanilla.VanillaTheme,
+    cfg: XNetConfig,
+    vw: f32,
+    vh: f32,
+    mut u: XnUiState,
+) needs { marrow.Ui } {
+    if !u.cfg_init { ui_load_cfg_draft(mut u, cfg) }
+    let pw: f32 = 308.0f32
+    let ph: f32 = 236.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(left, top, pw, ph)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+    marrow.Ui.r#region("xn.cfg.excl", panel, true)
+
+    draw_text_dark("xn.cfg.t", "XNet Configuration", left + 10.0f32, top + 8.0f32, 0x2222_22FFu32)
+    if px_btn("xn.cfg.zfe", "0 FE Mode", marrow.rect(left + 224.0f32, top + 5.0f32, 76.0f32, 15.0f32), true, false, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        let z: XNetConfig = ui_build_cfg_from_draft(u, cfg)
+        XNetConfig.set_zero_fe_mode(mut z)
+        ui_load_cfg_draft(mut u, z)
+    }
+
+    let well: marrow.Rect = marrow.rect(left + 8.0f32, top + 24.0f32, 278.0f32, 182.0f32)
+    let track: marrow.Rect = marrow.rect(left + 288.0f32, top + 24.0f32, 12.0f32, 182.0f32)
+    inset_well(well, 0x8B8B_8BFFu32)
+    let row_h: f32 = 18.0f32
+    u.cfg_scroll = kit_vanilla.chunky_scrollbar(th, "xn.cfg.sb", track, well, 22.0f32 * row_h, 180.0f32, row_h)
+    let inner: marrow.Rect = marrow.rect(well.x + 1.0f32, well.y + 1.0f32, well.w - 2.0f32, well.h - 2.0f32)
+    marrow.Ui.push_clip(inner)
+    for i in 0u64..20u64 {
+        let ry: f32 = kit_vanilla.snap_px(inner.y + i.to_f32() * row_h - u.cfg_scroll)
+        if ry + row_h < inner.y || ry > inner.y + inner.h { continue }
+        if (i & 1u64) == 1u64 { fill_r(marrow.rect(inner.x, ry, inner.w, row_h), 0x8282_82FFu32) }
+        draw_text_sm("xn.cfg.l.${i}", cfg_label(i), inner.x + 4.0f32, ry + 5.0f32, 0.9f32, 0x1A1A_1AFFu32, false)
+        let cur: str = if i < u.cfg_texts.len() { u.cfg_texts[i].clone() } else { "0" }
+        let er: marrow.InputResult = draw_edit("xn.cfg.v.${i}", cur, "", 12u32,
+            marrow.rect(inner.x + 180.0f32, ry + 2.0f32, 92.0f32, 14.0f32), mut u)
+        if er.changed && i < u.cfg_texts.len() { u.cfg_texts[i] = er.value }
+    }
+    let ry20: f32 = kit_vanilla.snap_px(inner.y + 20.0f32 * row_h - u.cfg_scroll)
+    if ry20 + row_h >= inner.y && ry20 <= inner.y + inner.h {
+        draw_text_sm("xn.cfg.l20", "showNonFacadedWhileSneaking", inner.x + 4.0f32, ry20 + 5.0f32, 0.85f32, 0x1A1A_1AFFu32, false)
+        let sl: str = if u.cfg_show_non_facaded { "[ON]" } else { "[OFF]" }
+        if px_btn("xn.cfg.v20", sl, marrow.rect(inner.x + 180.0f32, ry20 + 2.0f32, 92.0f32, 14.0f32), true, u.cfg_show_non_facaded, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+            u.cfg_show_non_facaded = !u.cfg_show_non_facaded
+        }
+    }
+    let ry21: f32 = kit_vanilla.snap_px(inner.y + 21.0f32 * row_h - u.cfg_scroll)
+    if ry21 + row_h >= inner.y && ry21 <= inner.y + inner.h {
+        draw_text_sm("xn.cfg.l21", "unsidedBlocks", inner.x + 4.0f32, ry21 + 5.0f32, 0.9f32, 0x1A1A_1AFFu32, false)
+        let er: marrow.InputResult = draw_edit("xn.cfg.v21", u.cfg_unsided, "", 1024u32,
+            marrow.rect(inner.x + 100.0f32, ry21 + 2.0f32, 172.0f32, 14.0f32), mut u)
+        if er.changed { u.cfg_unsided = er.value }
+    }
+    marrow.Ui.pop_clip()
+
+    if px_btn("xn.cfg.rst", "Reset Defaults", marrow.rect(left + 8.0f32, top + 212.0f32, 96.0f32, 16.0f32), true, false, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        ui_load_cfg_draft(mut u, XNetConfig.defaults())
+    }
+    if px_btn("xn.cfg.can", "Cancel", marrow.rect(left + 128.0f32, top + 212.0f32, 76.0f32, 16.0f32), true, false, 0u32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        u.cfg_close_pending = true
+    }
+    if px_btn("xn.cfg.sav", "Save & Close", marrow.rect(left + 212.0f32, top + 212.0f32, 88.0f32, 16.0f32), true, false, 0x2D7D_3AFFu32, 0u32, u.lmb_edge, u.rmb_edge, false) == 1u8 {
+        u.cfg_save_pending = true
+        u.cfg_close_pending = true
+    }
+}
+
+/// Top-level 2D GUI render entry point called from `on_hud_2d`.
+pub fn render_xnet_gui(
+    w: XNetWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    now_tick: u64,
+    mut u: XnUiState,
+) -> bool needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
+    if !u.pending_clip_out.is_empty() {
+        let js: str = std.mem.replace<str>(mut u.pending_clip_out, "")
+        if js.len() <= 16_384u64 {
+            let _ = marrow.Ui.set_clipboard(js)
+        }
+    }
+    let (vw, vh) = marrow.Ui.viewport()
+    if !(vw > 16.0f32) || !(vh > 16.0f32) { return false }
+
+    if u.request_blur {
+        marrow.Ui.set_focus(0u64)
+        u.request_blur = false
+    }
+    u.text_focused = false
+
+    let mb: u32 = marrow.Input.mouse_buttons()
+    u.lmb_edge = (mb & 1u32) != 0u32 && (u.prev_mb & 1u32) == 0u32
+    u.rmb_edge = (mb & 2u32) != 0u32 && (u.prev_mb & 2u32) == 0u32
+    u.prev_mb = mb
+
+    if !u.config_open && sess.screen_id == SCREEN_NONE {
+        return false
+    }
+    if marrow.Ui.is_screen_suspended() {
+        return false
+    }
+
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let mods: u8 = marrow.Input.mods_mask()
+    let shift: bool = (mods & marrow.MOD_SHIFT) != 0u8
+    let tip: TipBox = TipBox.empty()
+
+    marrow.Ui.push_layer(marrow.UiLayer.Bg)
+    fill_r(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x0000_0080u32)
+    marrow.Ui.pop_layer()
+
+    if u.config_open {
+        draw_config_screen(th, w.config, vw, vh, mut u)
+        return true
+    }
+
+    marrow.Ui.set_screen_menu_meta(0u32, make_item_view(w.catalog, inv.carried, true))
+    if sess.screen_id == SCREEN_CONTROLLER {
+        draw_controller_screen(th, w, sess, inv, vw, vh, now_tick, shift, mut u, mut tip)
+    } else if sess.screen_id == SCREEN_ROUTER {
+        draw_router_screen(th, w, sess, vw, vh, now_tick, mut u, mut tip)
+    } else if sess.screen_id == SCREEN_WIRELESS_ROUTER {
+        draw_wireless_screen(w, sess, vw, vh, mut u, mut tip)
+    } else if sess.screen_id == SCREEN_CONNECTOR {
+        draw_connector_screen(w, sess, vw, vh, mut u, mut tip)
+    } else if sess.screen_id == SCREEN_FILTER_MODULE {
+        draw_filter_module_screen(th, w, sess, inv, vw, vh, mut u, mut tip)
+    }
+
+    if !ItemStack.is_empty(inv.carried) {
+        let (mx, my) = marrow.Input.mouse_pos()
+        marrow.Ui.push_layer(marrow.UiLayer.Drag)
+        marrow.Ui.item("xn.carried", make_item_view(w.catalog, inv.carried, true),
+            marrow.rect(kit_vanilla.snap_px(mx - 8.0f32), kit_vanilla.snap_px(my - 8.0f32), 16.0f32, 16.0f32))
+        marrow.Ui.pop_layer()
+    } else if tip.active {
+        marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+        while tip.colors.len() < tip.lines.len() { tip.colors.push(0xAAAAAAFFu32) }
+        kit_vanilla.draw_mc_tooltip_sdk("xn.tip", tip.title, tip.lines.view_of(), tip.colors.view_of(), tip.mod_name)
+        marrow.Ui.pop_layer()
+    }
+    true
+}

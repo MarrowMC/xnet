@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "xnet:filter_module",
+    {
+      "id": "rftoolsbase:filter_module",
+      "required": false
+    }
+  ]
+}

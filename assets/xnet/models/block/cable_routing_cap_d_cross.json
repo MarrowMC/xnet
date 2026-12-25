@@ -1,0 +1,31 @@
+{
+  "textures": {
+    "particle": "xnet:block/cable4/normal_none_netcable",
+    "cap": "xnet:block/cable4/normal_cross_netcable"
+  },
+  "elements": [
+    {
+      "from": [
+        6.4,
+        6.4,
+        6.4
+      ],
+      "to": [
+        9.6,
+        9.6,
+        9.6
+      ],
+      "faces": {
+        "down": {
+          "texture": "#cap",
+          "uv": [
+            0,
+            0,
+            16,
+            16
+          ]
+        }
+      }
+    }
+  ]
+}

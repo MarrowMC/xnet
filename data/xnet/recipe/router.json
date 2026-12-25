@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:comparator",
+    "F": "#c:machine_frames",
+    "I": "minecraft:powered_rail",
+    "i": "#c:ingots/iron",
+    "o": "#c:ender_pearls",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "ICI",
+    "rFr",
+    "ioi"
+  ],
+  "result": {
+    "id": "xnet:router"
+  }
+}

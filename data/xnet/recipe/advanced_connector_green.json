@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "xnet:connector_green",
+    "d": "minecraft:diamond",
+    "o": "#c:ender_pearls",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "Co",
+    "dr"
+  ],
+  "result": {
+    "id": "xnet:advanced_connector_green"
+  }
+}

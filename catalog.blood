@@ -1,0 +1,303 @@
+namespace xnet
+
+// Item and fluid catalog loaded from Marrow's `VCAT` v1 snapshot, pre-seeded with
+// all 27 XNet items plus core vanilla items/fluids and bucket-to-fluid resolution.
+
+priv const VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const VCAT_VERSION: u16 = 1u16
+priv const VCAT_HEADER_BYTES: u64 = 16u64
+priv const VCAT_ENTRY_BYTES: u64 = 20u64
+priv const VCAT_KIND_ITEM: u8 = 0u8
+priv const VCAT_KIND_FLUID: u8 = 1u8
+
+/// Metadata record for one registered item in `ItemCatalog`.
+pub struct CatalogItem {
+    /// Canonical `xxh64("ns:path", 0)` hash.
+    pub hash: u64
+    /// Full registry ID (`"ns:path"`).
+    pub id: str
+    /// Lowercase namespace (`"minecraft"`, `"xnet"`, etc.).
+    pub ns: str
+    /// Localized display name.
+    pub display_name: str
+    /// Lowercase ASCII display name for fast search.
+    pub name_lower: str
+    /// Maximum stack size (`1..=99`).
+    pub max_stack: i64
+    /// Maximum durability (`0` when non-damageable).
+    pub max_damage: u32
+}
+
+/// Lookup table of registered vanilla and mod items and fluids.
+pub struct ItemCatalog {
+    /// Dense item entries.
+    pub items: Vec<CatalogItem>
+    /// `item_hash -> index in items`.
+    pub by_hash: Map<u64, u32>
+    /// `fold_resource_id28(item_hash) -> item_hash`.
+    pub by_id28: Map<u32, u64>
+    /// Known fluid hashes (`xxh64("ns:fluid", 0)` -> `"ns:fluid"`).
+    pub fluids: Map<u64, str>
+    /// `bucket_item_hash -> fluid_hash` mapping for fluid ghost-slot filters.
+    pub bucket_to_fluid: Map<u64, u64>
+    /// Whether a host `VCAT` snapshot has been loaded.
+    pub vcat_loaded: bool
+}
+
+/// Creates a new `ItemCatalog` pre-seeded with XNet's 27 items and vanilla fluids.
+pub fn ItemCatalog.new() -> ItemCatalog {
+    let c: ItemCatalog = ItemCatalog {
+        items: Vec.new<CatalogItem>(),
+        by_hash: Map.new<u64, u32>(),
+        by_id28: Map.new<u32, u64>(),
+        fluids: Map.new<u64, str>(),
+        bucket_to_fluid: Map.new<u64, u64>(),
+        vcat_loaded: false,
+    }
+    ItemCatalog.seed_defaults(mut c)
+    c
+}
+
+/// Registers a fluid ID and its conventional `<ns>:<path>_bucket` mapping.
+pub fn ItemCatalog.register_fluid(mut c: ItemCatalog, fluid_id: str) {
+    if fluid_id.is_empty() || fluid_id == "minecraft:empty" { return }
+    if fluid_id.contains(":flowing_") { return }
+    let fh: u64 = prim.id_hash_full(fluid_id)
+    if fh == 0u64 { return }
+    c.fluids.insert(fh, fluid_id.clone())
+    let b_id: str = "${fluid_id}_bucket"
+    c.bucket_to_fluid.insert(prim.id_hash_full(b_id), fh)
+}
+
+/// Inserts or updates a single item entry in `c`.
+pub fn ItemCatalog.upsert(mut c: ItemCatalog, id: str, display_name: str, max_stack: i64, max_damage: u32) {
+    if id.is_empty() { return }
+    let h: u64 = prim.id_hash_full(id)
+    if h == 0u64 { return }
+    let ms: i64 = clamp_i64(if max_stack < 1i64 { 64i64 } else { max_stack }, 1i64, 99i64)
+    let raw: [u8] = id
+    let ns: str = match content.split_content_id(raw) {
+        .Some((n, _p)) => ascii_lower(n),
+        .None => "minecraft",
+    }
+    let dname: str = if display_name.is_empty() { id.clone() } else { display_name.clone() }
+    let nlow: str = ascii_lower(dname)
+    let id28: u32 = fold_resource_id28(h)
+    if !c.by_id28.contains(id28) {
+        c.by_id28.insert(id28, h)
+    }
+    let entry: CatalogItem = CatalogItem {
+        hash: h,
+        id: id.clone(),
+        ns: move ns,
+        display_name: move dname,
+        name_lower: move nlow,
+        max_stack: ms,
+        max_damage: max_damage,
+    }
+    if c.by_hash.lookup(h) is .Some(idx) {
+        c.items[idx.to_u64()] = move entry
+    } else {
+        let idx: u32 = c.items.len().to_u32()
+        c.items.push(move entry)
+        c.by_hash.insert(h, idx)
+    }
+}
+
+priv fn ItemCatalog.seed_defaults(mut c: ItemCatalog) {
+    ItemCatalog.upsert(mut c, "xnet:controller", "Controller", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:router", "Router", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:wireless_router", "Wireless Router", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:antenna_base", "Antenna Base", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:antenna", "Antenna", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:antenna_dish", "Antenna Dish", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:redstone_proxy", "Redstone Proxy", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:redstone_proxy_upd", "Redstone Proxy (update)", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:facade", "Facade", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:machine_frame", "Machine Frame", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_upgrade", "Connector Upgrade Kit", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:filter_module", "Filter Module", 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:netcable_blue", "Blue Network Cable", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:netcable_red", "Red Network Cable", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:netcable_yellow", "Yellow Network Cable", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:netcable_green", "Green Network Cable", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:netcable_routing", "Routing Network Cable", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_blue", "Blue Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_red", "Red Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_yellow", "Yellow Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_green", "Green Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:connector_routing", "Routing Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:advanced_connector_blue", "Advanced Blue Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:advanced_connector_red", "Advanced Red Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:advanced_connector_yellow", "Advanced Yellow Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:advanced_connector_green", "Advanced Green Connector", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "xnet:advanced_connector_routing", "Advanced Routing Connector (NOT)", 64i64, 0u32)
+
+    // Vanilla fluids + bucket mappings.
+    ItemCatalog.register_fluid(mut c, "minecraft:water")
+    ItemCatalog.register_fluid(mut c, "minecraft:lava")
+    ItemCatalog.register_fluid(mut c, "minecraft:milk")
+    ItemCatalog.upsert(mut c, "minecraft:water_bucket", "Water Bucket", 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:lava_bucket", "Lava Bucket", 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:milk_bucket", "Milk Bucket", 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:chest", "Chest", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:furnace", "Furnace", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:barrel", "Barrel", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:grass_block", "Grass Block", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "minecraft:stone", "Stone", 64i64, 0u32)
+}
+
+/// Loads a validated `VCAT` v1 binary snapshot into `c`, returning total entries loaded.
+pub fn ItemCatalog.load_vcat(mut c: ItemCatalog, raw: [u8]) -> u32 {
+    let total: u64 = raw.len()
+    if total < VCAT_HEADER_BYTES { return 0u32 }
+    if wire.get_u32_le(raw, 0u64) != VCAT_MAGIC { return 0u32 }
+    if wire.get_u16_le(raw, 4u64) != VCAT_VERSION { return 0u32 }
+    if wire.get_u16_le(raw, 6u64) != 0u16 { return 0u32 }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    if wire.get_u32_le(raw, 12u64).to_u64() != total { return 0u32 }
+    if count.to_u64() > (total - VCAT_HEADER_BYTES) / VCAT_ENTRY_BYTES { return 0u32 }
+
+    let pos: u64 = VCAT_HEADER_BYTES
+    for _i in 0u32..count {
+        if total - pos < VCAT_ENTRY_BYTES { return 0u32 }
+        let kind: u8 = raw[pos]
+        if kind != VCAT_KIND_ITEM && kind != VCAT_KIND_FLUID { return 0u32 }
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let name_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tab_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let id_hash: u64 = wire.get_u64_le(raw, pos + 12u64)
+        if id_len == 0u64 || id_hash == 0u64 { return 0u32 }
+        pos += VCAT_ENTRY_BYTES
+        let slen: u64 = id_len + name_len + tab_len
+        if total - pos < slen { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos..pos + id_len]) { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos + id_len..pos + id_len + name_len]) { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos + id_len + name_len..pos + slen]) { return 0u32 }
+        pos += slen
+    }
+    if pos != total { return 0u32 }
+
+    let added: u32 = 0u32
+    pos = VCAT_HEADER_BYTES
+    for _i in 0u32..count {
+        let kind: u8 = raw[pos]
+        let max_stack: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let name_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tab_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let max_dmg: u32 = wire.get_u32_le(raw, pos + 8u64)
+        pos += VCAT_ENTRY_BYTES
+        let id_s: str = std.text.from_utf8_slice(raw[pos..pos + id_len]) ?? ""
+        if kind == VCAT_KIND_ITEM {
+            let nm_s: str = std.text.from_utf8_slice(raw[pos + id_len..pos + id_len + name_len]) ?? ""
+            let ms: i64 = if max_stack == 0u8 { 64i64 } else { max_stack.to_i64() }
+            ItemCatalog.upsert(mut c, id_s, nm_s, ms, max_dmg)
+            added += 1u32
+        } else {
+            ItemCatalog.register_fluid(mut c, id_s)
+            added += 1u32
+        }
+        pos += id_len + name_len + tab_len
+    }
+    c.vcat_loaded = true
+    added
+}
+
+/// Returns the maximum stack size for `hash` (`64` when unknown).
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.max_stack(c: ItemCatalog, hash: u64) -> i64 {
+    if hash == 0u64 { return 64i64 }
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].max_stack,
+        .None => 64i64,
+    }
+}
+
+/// Returns the registry ID string for `hash`, or `""` when unknown.
+pub fn ItemCatalog.id_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].id.clone(),
+        .None => "",
+    }
+}
+
+/// Returns the display name for `hash`, or a short fallback when unknown.
+pub fn ItemCatalog.name_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].display_name.clone(),
+        .None => if hash == 0u64 { "Empty" } else { "Item #${hash}" },
+    }
+}
+
+/// Returns the lowercase namespace for `hash`.
+pub fn ItemCatalog.ns_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].ns.clone(),
+        .None => "minecraft",
+    }
+}
+
+/// Returns `true` when `a` and `b` share the same item namespace (for `FilterModule` `Mod` mode).
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.same_namespace(c: ItemCatalog, a: u64, b: u64) -> bool {
+    let .Some(ia) = c.by_hash.lookup(a) else { return false }
+    let .Some(ib) = c.by_hash.lookup(b) else { return false }
+    c.items[ia.to_u64()].ns == c.items[ib.to_u64()].ns
+}
+
+/// Resolves a fluid-filter ghost item (bucket or fluid hash) to a fluid `xxh64` (`0` when not a fluid).
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.fluid_for_item(c: ItemCatalog, item_hash: u64) -> u64 {
+    if item_hash == 0u64 { return 0u64 }
+    if c.bucket_to_fluid.lookup(item_hash) is .Some(fh) { return fh }
+    if c.fluids.contains(item_hash) { return item_hash }
+    0u64
+}
+
+/// Converts a `marrow.StackHandle` into an `ItemStack`, unfolding 28-bit `ResourceKey` IDs when present.
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.stack_from_handle(c: ItemCatalog, h: marrow.StackHandle) -> ItemStack {
+    if h.key.bits == 0u64 || h.amount <= 0i64 {
+        return ItemStack.empty()
+    }
+    if c.by_hash.contains(h.key.bits) {
+        return ItemStack.new(h.key.bits, (h.aux_val & 0xFFFF_FFFFu64).to_u32(), h.amount)
+    }
+    if resource.key_kind_raw(h.key) == 0u8 {
+        let id28: u32 = resource.key_id(h.key)
+        if c.by_id28.lookup(id28) is .Some(full_h) {
+            let m_aux: u32 = (h.aux_val & 0xFFFF_FFFFu64).to_u32()
+            let m_key: u32 = resource.key_meta_hash(h.key)
+            let meta: u32 = if m_aux != 0u32 { m_aux } else { m_key }
+            return ItemStack.new(full_h, meta, h.amount)
+        }
+    }
+    ItemStack.from_handle(h)
+}
+
+/// Pretty-prints a `"ns:some_block"` ID when absent from `VCAT`.
+pub fn pretty_block_id(id: str) -> str {
+    let raw: [u8] = id
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == ':' { start = i + 1u64
+            break }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let cap: bool = true
+    for i in start..raw.len() {
+        let ch: u8 = raw[i]
+        if ch == '_' {
+            b.push_byte(' ')
+            cap = true
+        } else if cap && ch >= 'a' && ch <= 'z' {
+            b.push_byte(ch - 32u8)
+            cap = false
+        } else {
+            b.push_byte(ch)
+            cap = false
+        }
+    }
+    b.to_str() ?? id.clone()
+}

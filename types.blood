@@ -1,0 +1,1096 @@
+namespace xnet
+
+// Core XNet data model: connector & channel settings, nodes, wireless registry,
+// SoA/CSR network graph, and pre-allocated steady-state tick scratch buffers.
+
+/// Shared connector settings matching upstream `AbstractConnectorSettings.BaseSettings`.
+@derive(Copy, Eq)
+pub struct BaseConnSettings {
+    /// Redstone activation mode.
+    pub rs_mode: RsMode
+    /// Four logic-color gate slots (`0 = OFF`, `1..=15` active; all non-zero must be on).
+    pub colors: [u8; 4]
+    /// Side facing override on Advanced Connectors (`0..=5`, or `FACE_NONE` for default physical face).
+    pub facing_override: u8
+    /// Last observed connector rising-edge pulse counter (for `RsMode.Pulse`).
+    pub prev_pulse: u32
+}
+
+/// Returns default `BaseConnSettings`.
+@budget(max_heap_allocs: 0)
+pub fn BaseConnSettings.defaults() -> BaseConnSettings {
+    BaseConnSettings {
+        rs_mode: .Ignored,
+        colors: [0u8; 4],
+        facing_override: FACE_NONE,
+        prev_pulse: 0u32,
+    }
+}
+
+/// Computes the 16-bit AND-mask of all non-`OFF` color slots in `b`.
+@budget(max_heap_allocs: 0)
+pub fn BaseConnSettings.colors_mask(b: BaseConnSettings) -> u16 {
+    let m: u16 = 0u16
+    for i in 0u64..4u64 {
+        let c: u8 = b.colors[i]
+        if c > 0u8 && c < 16u8 {
+            m = m | (1u16 << c.to_u16())
+        }
+    }
+    m
+}
+
+/// Returns the effective target-block face accessed by a connector at `conn_side` (direction from connector to block).
+@budget(max_heap_allocs: 0)
+pub fn BaseConnSettings.access_face(b: BaseConnSettings, conn_side: u8, advanced: bool) -> u8 {
+    let phys: u8 = face_opposite(conn_side)
+    if advanced && b.facing_override < 6u8 { b.facing_override } else { phys }
+}
+
+/// Item connector settings matching upstream `ItemConnectorSettings`.
+@derive(Copy, Eq)
+pub struct ItemConnSettings {
+    /// Insert or extract.
+    pub mode: InsExtMode
+    /// Slot selection strategy when extracting.
+    pub extract_mode: ExtractMode
+    /// Batch size strategy when extracting.
+    pub stack_mode: StackMode
+    /// Speed unit (`ticks = speed * 5`; default `2` = 10 ticks).
+    pub speed: u8
+    /// Controller indexed Filter Module slot (`-1` = off, `1..=4` = slot index).
+    pub filter_index: i8
+    /// Match by shared item tags.
+    pub tags_mode: bool
+    /// Match by item damage/metadata value.
+    pub meta_mode: bool
+    /// Match by exact `MCP1` data components (`meta_id`).
+    pub nbt_mode: bool
+    /// Invert filter match.
+    pub blacklist: bool
+    /// Insertion priority (higher goes first).
+    pub priority: i32
+    /// Keep-at-least (Ext) or fill-up-to (Ins) item count (`OPT_NONE_I32` when unset).
+    pub count: i32
+    /// Items per operation when `stack_mode == Count` (`OPT_NONE_I32` -> 1, clamped `1..=64`).
+    pub extract_amount: i32
+    /// 18 ghost filter slots (`ItemKey.empty()` when unset).
+    pub filters: [ItemKey; 18]
+    /// Rotating slot cursor for `ExtractMode.Order`.
+    pub extract_cursor: u32
+}
+
+/// Returns default `ItemConnSettings`.
+@budget(max_heap_allocs: 0)
+pub fn ItemConnSettings.defaults() -> ItemConnSettings {
+    ItemConnSettings {
+        mode: .Ins,
+        extract_mode: .First,
+        stack_mode: .Single,
+        speed: 2u8,
+        filter_index: -1i8,
+        tags_mode: false,
+        meta_mode: false,
+        nbt_mode: false,
+        blacklist: false,
+        priority: 0i32,
+        count: OPT_NONE_I32,
+        extract_amount: OPT_NONE_I32,
+        filters: [ItemKey.empty(); 18],
+        extract_cursor: 0u32,
+    }
+}
+
+/// Returns `true` when at least one of the 18 ghost filter slots is non-empty.
+@budget(max_heap_allocs: 0)
+pub fn ItemConnSettings.has_any_filter(s: ItemConnSettings) -> bool {
+    for i in 0u64..ITEM_FILTER_SIZE {
+        if s.filters[i].hash != 0u64 { return true }
+    }
+    false
+}
+
+/// Fluid connector settings matching upstream `FluidConnectorSettings`.
+@derive(Copy, Eq)
+pub struct FluidConnSettings {
+    /// Insert or extract.
+    pub mode: InsExtMode
+    /// Speed unit (`ticks = speed * 10`; default `2` = 20 ticks).
+    pub speed: u8
+    /// Insertion priority (higher goes first).
+    pub priority: i32
+    /// Max mB per operation (`OPT_NONE_I32` uses `maxFluidRateNormal` / `maxFluidRateAdvanced`).
+    pub rate: i32
+    /// Min mB to leave (Ext) or max mB to fill (Ins) (`OPT_NONE_I32` when unset).
+    pub minmax: i32
+    /// Ghost filter bucket/fluid item (`ItemKey.empty()` when unset).
+    pub filter: ItemKey
+}
+
+/// Returns default `FluidConnSettings`.
+@budget(max_heap_allocs: 0)
+pub fn FluidConnSettings.defaults() -> FluidConnSettings {
+    FluidConnSettings {
+        mode: .Ins,
+        speed: 2u8,
+        priority: 0i32,
+        rate: OPT_NONE_I32,
+        minmax: OPT_NONE_I32,
+        filter: ItemKey.empty(),
+    }
+}
+
+/// Energy connector settings matching upstream `EnergyConnectorSettings`.
+@derive(Copy, Eq)
+pub struct EnergyConnSettings {
+    /// Insert or extract.
+    pub mode: InsExtMode
+    /// Priority (higher goes first for both extract and insert).
+    pub priority: i32
+    /// Max RF/FE per tick (`OPT_NONE_I32` uses `maxRfRateNormal` / `maxRfRateAdvanced`).
+    pub rate: i32
+    /// Min RF/FE threshold (Ext) or max RF/FE threshold (Ins) (`OPT_NONE_I32` when unset).
+    pub minmax: i32
+}
+
+/// Returns default `EnergyConnSettings`.
+@budget(max_heap_allocs: 0)
+pub fn EnergyConnSettings.defaults() -> EnergyConnSettings {
+    EnergyConnSettings {
+        mode: .Ins,
+        priority: 0i32,
+        rate: OPT_NONE_I32,
+        minmax: OPT_NONE_I32,
+    }
+}
+
+/// One of 4 sensor rows on a Logic connector matching upstream `RSSensor`.
+@derive(Copy, Eq)
+pub struct RsSensor {
+    /// Sensor target kind.
+    pub mode: SensorMode
+    /// Comparison operator.
+    pub op: Operator
+    /// Comparison threshold amount.
+    pub amount: i32
+    /// Output logic color index (`0..=15`).
+    pub output_color: u8
+    /// Optional ghost filter item (for `Item` and `Fluid` modes).
+    pub filter: ItemKey
+}
+
+/// Returns a disabled default `RsSensor`.
+@budget(max_heap_allocs: 0)
+pub fn RsSensor.defaults() -> RsSensor {
+    RsSensor {
+        mode: .Off,
+        op: .Equal,
+        amount: 0i32,
+        output_color: 0u8,
+        filter: ItemKey.empty(),
+    }
+}
+
+/// Logic output configuration and runtime state matching upstream `RSOutput`.
+@derive(Copy, Eq)
+pub struct RsOutput {
+    /// Gate/filter mode (`Direct` only on normal connectors; all 12 on advanced).
+    pub filter: LogicFilter
+    /// First input logic color (`0..=15`).
+    pub in1: u8
+    /// Second input logic color (`0..=15`).
+    pub in2: u8
+    /// Emitted redstone strength when active (`0..=15`).
+    pub redstone_out: u8
+    /// Optional pulse/impulse mode on boolean gates.
+    pub impulse: bool
+    /// Impulse duration in ticks (`1..=9999`).
+    pub impulse_duration: i32
+    /// Target rising-edge count for `Counter`.
+    pub counting_holder: i32
+    /// Target tick period for `Timer` (`>= 5`).
+    pub ticks_holder: i32
+    /// Runtime flip-flop state for `Latch`.
+    pub flip_flop: bool
+    /// Runtime previous input state for edge detection (`Latch`, `Counter`, `impulse`).
+    pub last_input_true: bool
+    /// Runtime remaining impulse ticks.
+    pub impulse_remaining: i32
+    /// Runtime current counter value.
+    pub counting_current: i32
+    /// Runtime current timer tick value.
+    pub ticks_current: i32
+}
+
+/// Returns default `RsOutput`.
+@budget(max_heap_allocs: 0)
+pub fn RsOutput.defaults() -> RsOutput {
+    RsOutput {
+        filter: .Direct,
+        in1: 0u8,
+        in2: 0u8,
+        redstone_out: 0u8,
+        impulse: false,
+        impulse_duration: 1i32,
+        counting_holder: 0i32,
+        ticks_holder: 5i32,
+        flip_flop: false,
+        last_input_true: false,
+        impulse_remaining: 0i32,
+        counting_current: 0i32,
+        ticks_current: 5i32,
+    }
+}
+
+/// Logic connector settings matching upstream `LogicConnectorSettings`.
+@derive(Copy, Eq)
+pub struct LogicConnSettings {
+    /// Sensor or Output.
+    pub mode: LogicMode
+    /// 4 sensor rows.
+    pub sensors: [RsSensor; 4]
+    /// Output gate configuration and runtime state.
+    pub output: RsOutput
+    /// Last computed 16-bit color mask (retained while chunk is unloaded).
+    pub color_mask: u16
+}
+
+/// Returns default `LogicConnSettings`.
+@budget(max_heap_allocs: 0)
+pub fn LogicConnSettings.defaults() -> LogicConnSettings {
+    LogicConnSettings {
+        mode: .Sensor,
+        sensors: [RsSensor.defaults(); 4],
+        output: RsOutput.defaults(),
+        color_mask: 0u16,
+    }
+}
+
+/// Tagged union of channel-specific connector settings.
+@derive(Copy, Eq)
+pub enum ConnKindSettings {
+    /// Item connector settings.
+    Item { s: ItemConnSettings }
+    /// Fluid connector settings.
+    Fluid { s: FluidConnSettings }
+    /// Energy connector settings.
+    Energy { s: EnergyConnSettings }
+    /// Logic connector settings.
+    Logic { s: LogicConnSettings }
+}
+
+/// One configured connector endpoint on a Controller channel (keyed by `(consumer_id, side)`).
+@derive(Copy, Eq)
+pub struct ConnEntry {
+    /// Persistent `ConsumerId` of the connector block.
+    pub consumer_id: u32
+    /// Direction from the connector block toward the connected machine (`0..=5`).
+    pub side: u8
+    /// Shared base settings (redstone, 4 colors, facing override, pulse).
+    pub base: BaseConnSettings
+    /// Channel-specific settings.
+    pub kind: ConnKindSettings
+}
+
+/// Creates a default `ConnEntry` for `ch_type`.
+@budget(max_heap_allocs: 0)
+pub fn ConnEntry.new_for(ch_type: ChannelType, consumer_id: u32, side: u8) -> Option<ConnEntry> {
+    let k: ConnKindSettings = match ch_type {
+        .Item => .Item { s: ItemConnSettings.defaults() },
+        .Fluid => .Fluid { s: FluidConnSettings.defaults() },
+        .Energy => .Energy { s: EnergyConnSettings.defaults() },
+        .Logic => .Logic { s: LogicConnSettings.defaults() },
+        .None => { return .None },
+    }
+    .Some(ConnEntry {
+        consumer_id: consumer_id,
+        side: side,
+        base: BaseConnSettings.defaults(),
+        kind: k,
+    })
+}
+
+/// Sanitizes `e` for a connector whose `advanced` status is known (server-authoritative clamp).
+@budget(max_heap_allocs: 0)
+pub fn ConnEntry.sanitize(mut e: ConnEntry, advanced: bool, cfg: XNetConfig) {
+    for i in 0u64..4u64 {
+        if e.base.colors[i] >= LOGIC_COLOR_COUNT { e.base.colors[i] = 0u8 }
+    }
+    if e.base.facing_override >= 6u8 { e.base.facing_override = FACE_NONE }
+    if !advanced { e.base.facing_override = FACE_NONE }
+    match e.kind {
+        .Item { s } => {
+            let ns: ItemConnSettings = s
+            ns.speed = normalize_speed_unit(ns.speed, advanced)
+            if ns.filter_index < -1i8 || ns.filter_index == 0i8 || ns.filter_index > 4i8 {
+                ns.filter_index = -1i8
+            }
+            ns.priority = clamp_i32(ns.priority, -1_000_000i32, 1_000_000i32)
+            if ns.count != OPT_NONE_I32 { ns.count = clamp_i32(ns.count, 0i32, 1_000_000_000i32) }
+            if ns.extract_amount != OPT_NONE_I32 { ns.extract_amount = clamp_i32(ns.extract_amount, 1i32, 64i32) }
+            for i in 0u64..ITEM_FILTER_SIZE {
+                if !ItemKey.is_valid(ns.filters[i]) { ns.filters[i] = ItemKey.empty() }
+            }
+            e.kind = .Item { s: ns }
+        },
+        .Fluid { s } => {
+            let ns: FluidConnSettings = s
+            ns.speed = normalize_speed_unit(ns.speed, advanced)
+            ns.priority = clamp_i32(ns.priority, -1_000_000i32, 1_000_000i32)
+            let max_r: i32 = clamp_i64(XNetConfig.max_fluid_rate(cfg, advanced), 1i64, 1_000_000_000i64).to_i32()
+            if ns.rate != OPT_NONE_I32 { ns.rate = clamp_i32(ns.rate, 0i32, max_r) }
+            if ns.minmax != OPT_NONE_I32 { ns.minmax = clamp_i32(ns.minmax, 0i32, 1_000_000_000i32) }
+            if !ItemKey.is_valid(ns.filter) { ns.filter = ItemKey.empty() }
+            if ns.mode == .Ext { e.base.facing_override = FACE_NONE }
+            e.kind = .Fluid { s: ns }
+        },
+        .Energy { s } => {
+            let ns: EnergyConnSettings = s
+            ns.priority = clamp_i32(ns.priority, -1_000_000i32, 1_000_000i32)
+            let max_r: i32 = clamp_i64(XNetConfig.max_rf_rate(cfg, advanced), 1i64, 1_000_000_000i64).to_i32()
+            if ns.rate != OPT_NONE_I32 { ns.rate = clamp_i32(ns.rate, 0i32, max_r) }
+            if ns.minmax != OPT_NONE_I32 { ns.minmax = clamp_i32(ns.minmax, 0i32, 1_000_000_000i32) }
+            if ns.mode == .Ext { e.base.facing_override = FACE_NONE }
+            e.kind = .Energy { s: ns }
+        },
+        .Logic { s } => {
+            let ns: LogicConnSettings = s
+            for i in 0u64..LOGIC_SENSORS {
+                if ns.sensors[i].output_color >= LOGIC_COLOR_COUNT { ns.sensors[i].output_color = 0u8 }
+                ns.sensors[i].amount = clamp_i32(ns.sensors[i].amount, 0i32, 1_000_000_000i32)
+                if !ItemKey.is_valid(ns.sensors[i].filter) { ns.sensors[i].filter = ItemKey.empty() }
+            }
+            if !advanced {
+                ns.output.filter = .Direct
+                ns.output.impulse = false
+            }
+            if ns.output.in1 >= LOGIC_COLOR_COUNT { ns.output.in1 = 0u8 }
+            if ns.output.in2 >= LOGIC_COLOR_COUNT { ns.output.in2 = 0u8 }
+            if ns.output.redstone_out > 15u8 { ns.output.redstone_out = 15u8 }
+            ns.output.impulse_duration = clamp_i32(ns.output.impulse_duration, 1i32, 9999i32)
+            ns.output.counting_holder = clamp_i32(ns.output.counting_holder, 0i32, 1_000_000_000i32)
+            ns.output.ticks_holder = clamp_i32(ns.output.ticks_holder, 5i32, 1_000_000_000i32)
+            if ns.mode == .Output { e.base.facing_override = FACE_NONE }
+            e.kind = .Logic { s: ns }
+        },
+    }
+}
+
+/// One of the 8 channels on a Controller matching upstream `ChannelInfo`.
+pub struct ChannelInfo {
+    /// Channel type (`.None` when empty).
+    pub ch_type: ChannelType
+    /// Optional channel name (required for Router publishing).
+    pub name: str
+    /// Whether this channel is actively ticked.
+    pub enabled: bool
+    /// Distribution mode (`Priority` default for Item, `RoundRobin` default for Fluid).
+    pub mode: ChannelMode
+    /// Countdown tick phase (`1..=1200`, matching upstream `200 * 6`).
+    pub delay: i32
+    /// Round-robin consumer offset.
+    pub rr_offset: u32
+    /// Active 16-bit logic color mask (Logic channels only).
+    pub colors: u16
+    /// Configured connector endpoints.
+    pub connectors: Vec<ConnEntry>
+}
+
+/// Returns an empty unused `ChannelInfo`.
+pub fn ChannelInfo.empty() -> ChannelInfo {
+    ChannelInfo {
+        ch_type: .None,
+        name: "",
+        enabled: false,
+        mode: .Priority,
+        delay: 0i32,
+        rr_offset: 0u32,
+        colors: 0u16,
+        connectors: Vec.new<ConnEntry>(),
+    }
+}
+
+/// Creates a fresh enabled `ChannelInfo` of `ch_type`.
+pub fn ChannelInfo.new_of(ch_type: ChannelType) -> ChannelInfo {
+    if ch_type == .None { return ChannelInfo.empty() }
+    ChannelInfo {
+        ch_type: ch_type,
+        name: "",
+        enabled: true,
+        mode: if ch_type == .Fluid { .RoundRobin } else { .Priority },
+        delay: 0i32,
+        rr_offset: 0u32,
+        colors: 0u16,
+        connectors: Vec.new<ConnEntry>(),
+    }
+}
+
+/// Deep-copies a `ChannelInfo`.
+pub fn ChannelInfo.clone_info(c: ChannelInfo) -> ChannelInfo {
+    let cs: Vec<ConnEntry> = Vec.with_capacity<ConnEntry>(c.connectors.len())
+    for i in 0u64..c.connectors.len() { cs.push(c.connectors[i]) }
+    ChannelInfo {
+        ch_type: c.ch_type,
+        name: c.name.clone(),
+        enabled: c.enabled,
+        mode: c.mode,
+        delay: c.delay,
+        rr_offset: c.rr_offset,
+        colors: c.colors,
+        connectors: move cs,
+    }
+}
+
+/// Finds the index of `(consumer_id, side)` inside `c.connectors`.
+@budget(max_heap_allocs: 0)
+pub fn ChannelInfo.find_conn(c: ChannelInfo, consumer_id: u32, side: u8) -> Option<u64> {
+    for i in 0u64..c.connectors.len() {
+        let e: ConnEntry = c.connectors[i]
+        if e.consumer_id == consumer_id && e.side == side { return .Some(i) }
+    }
+    .None
+}
+
+/// Standalone `xnet:filter_module` payload matching upstream `RFToolsBase` `FilterModuleData`.
+pub struct FilterModuleData {
+    /// 30 ghost filter slots.
+    pub slots: [ItemKey; 30]
+    /// Explicit item tag IDs (`"ns:path"`).
+    pub tags: Vec<str>
+    /// Invert match when `true`.
+    pub blacklist: bool
+    /// Match item damage/durability.
+    pub damage: bool
+    /// Match exact `MCP1` components (`meta_id`).
+    pub components: bool
+    /// Match item namespace (mod ID).
+    pub mod_mode: bool
+}
+
+/// Returns an empty default `FilterModuleData`.
+pub fn FilterModuleData.empty() -> FilterModuleData {
+    FilterModuleData {
+        slots: [ItemKey.empty(); 30],
+        tags: Vec.new<str>(),
+        blacklist: false,
+        damage: false,
+        components: false,
+        mod_mode: false,
+    }
+}
+
+/// Deep-copies a `FilterModuleData`.
+pub fn FilterModuleData.clone_data(d: FilterModuleData) -> FilterModuleData {
+    let ts: Vec<str> = Vec.with_capacity<str>(d.tags.len())
+    for i in 0u64..d.tags.len() { ts.push(d.tags[i].clone()) }
+    FilterModuleData {
+        slots: d.slots,
+        tags: move ts,
+        blacklist: d.blacklist,
+        damage: d.damage,
+        components: d.components,
+        mod_mode: d.mod_mode,
+    }
+}
+
+/// One placed cable, connector, or advanced connector (optionally covered by a facade).
+pub struct CableNode {
+    /// World coordinate.
+    pub pos: Pos3
+    /// Cable, Connector, or AdvancedConnector.
+    pub kind: CableKind
+    /// Cable color (`Blue..Routing`).
+    pub color: CableColor
+    /// Persistent `ConsumerId` (`0` for plain cables, `>= 1` for connectors).
+    pub consumer_id: u32
+    /// Assigned `BlobId` from the latest topology rebuild (`0` = unassigned).
+    pub blob_id: u32
+    /// Assigned `NetworkId` (`0` = no provider; first provider's ID).
+    pub network_id: u32
+    /// Optional user-assigned connector name.
+    pub name: str
+    /// 6-bit mask of enabled connector directions (`0x3F` = all enabled).
+    pub enabled_mask: u8
+    /// Cached per-face `ConnType` (`down, up, north, south, west, east`).
+    pub sides: [ConnType; 6]
+    /// Cached waterlogged flag.
+    pub waterlogged: bool
+    /// Mimicked `BlockState` string when covered by a Facade (`""` = not facaded).
+    pub mimic_state: str
+    /// Internal RF/FE buffer (connectors only).
+    pub energy: i64
+    /// Per-side remaining RF/FE push allowance armed by an Energy channel this tick.
+    pub input_from_side: [i64; 6]
+    /// Last observed incoming redstone power (`0..=15`).
+    pub power_in: u8
+    /// Cumulative rising-edge redstone pulse counter.
+    pub pulse_counter: u32
+    /// Current emitted per-side redstone output (`0..=15`, weak and strong).
+    pub power_out: [u8; 6]
+}
+
+/// Creates a fresh `CableNode`.
+pub fn CableNode.new(pos: Pos3, kind: CableKind, color: CableColor, consumer_id: u32) -> CableNode {
+    CableNode {
+        pos: pos,
+        kind: kind,
+        color: color,
+        consumer_id: consumer_id,
+        blob_id: 0u32,
+        network_id: 0u32,
+        name: "",
+        enabled_mask: 0x3Fu8,
+        sides: [.None; 6],
+        waterlogged: false,
+        mimic_state: "",
+        energy: 0i64,
+        input_from_side: [0i64; 6],
+        power_in: 0u8,
+        pulse_counter: 0u32,
+        power_out: [0u8; 6],
+    }
+}
+
+/// Returns `true` when `face` (`0..=5`) is enabled on connector `n`.
+@budget(max_heap_allocs: 0)
+pub fn CableNode.is_side_enabled(n: CableNode, face: u8) -> bool {
+    face < 6u8 && (n.enabled_mask & (1u8 << face)) != 0u8
+}
+
+/// Returns `true` when `n` is covered by a facade.
+@budget(max_heap_allocs: 0)
+pub fn CableNode.is_facaded(n: CableNode) -> bool {
+    !n.mimic_state.is_empty()
+}
+
+/// One placed `xnet:controller`.
+pub struct ControllerNode {
+    /// World coordinate.
+    pub pos: Pos3
+    /// 6-way block facing (`0..=5`).
+    pub facing: u8
+    /// Persistent `NetworkId` owned by this controller.
+    pub network_id: u32
+    /// Attached non-routing cable `BlobId` (`0` when disconnected).
+    pub blob_id: u32
+    /// Attached cable color ordinal (`0..=3`, or `255` when disconnected).
+    pub attached_color: u8
+    /// True when 2+ controllers share the same cable blob (error blockstate, halts ticking).
+    pub error: bool
+    /// True when the last tick lacked enough RF/FE to run.
+    pub out_of_rf: bool
+    /// Stored RF/FE energy.
+    pub energy: i64
+    /// RF/FE received so far during the current server tick (capped by `controller_rf_per_tick`).
+    pub recv_this_tick: i64
+    /// Combined 16-bit logic color mask across all enabled Logic channels.
+    pub colors: u16
+    /// 4 indexed `xnet:filter_module` inventory slots.
+    pub filter_slots: [ItemStack; 4]
+    /// 8 channels (`0..=7`).
+    pub channels: Vec<ChannelInfo>
+    /// Last synced `error` blockstate boolean (`255` = unsynced).
+    pub synced_error: u8
+}
+
+/// Creates a fresh `ControllerNode` with 8 empty channels.
+pub fn ControllerNode.new(pos: Pos3, facing: u8, network_id: u32) -> ControllerNode {
+    let chs: Vec<ChannelInfo> = Vec.with_capacity<ChannelInfo>(MAX_CHANNELS)
+    for _i in 0u64..MAX_CHANNELS { chs.push(ChannelInfo.empty()) }
+    ControllerNode {
+        pos: pos,
+        facing: if facing < 6u8 { facing } else { FACE_NORTH },
+        network_id: network_id,
+        blob_id: 0u32,
+        attached_color: 255u8,
+        error: false,
+        out_of_rf: false,
+        energy: 0i64,
+        recv_this_tick: 0i64,
+        colors: 0u16,
+        filter_slots: [ItemStack.empty(); 4],
+        channels: move chs,
+        synced_error: 255u8,
+    }
+}
+
+/// One `(controller_pos, channel_index) -> published_name` mapping on a Router.
+pub struct RouterMapping {
+    /// Local controller coordinate.
+    pub controller_pos: Pos3
+    /// Channel index (`0..=7`).
+    pub channel: u8
+    /// Published routing channel name (non-empty).
+    pub published_name: str
+}
+
+/// One placed `xnet:router`.
+pub struct RouterNode {
+    /// World coordinate.
+    pub pos: Pos3
+    /// 6-way block facing (`0..=5`).
+    pub facing: u8
+    /// Placing player UUID (for private wireless channel scoping).
+    pub owner: Uuid128
+    /// Attached routing-cable `BlobId` (`0` if standalone single-router bridge).
+    pub routing_blob_id: u32
+    /// Count of distinct published channels on this routing network.
+    pub channel_count: u32
+    /// True when `channel_count > maxPublishedChannels`.
+    pub error: bool
+    /// Last synced `error` blockstate boolean (`255` = unsynced).
+    pub synced_error: u8
+    /// Published local channel mappings.
+    pub mappings: Vec<RouterMapping>
+}
+
+/// Creates a fresh `RouterNode`.
+pub fn RouterNode.new(pos: Pos3, facing: u8, owner: Uuid128) -> RouterNode {
+    RouterNode {
+        pos: pos,
+        facing: if facing < 6u8 { facing } else { FACE_NORTH },
+        owner: owner,
+        routing_blob_id: 0u32,
+        channel_count: 0u32,
+        error: false,
+        synced_error: 255u8,
+        mappings: Vec.new<RouterMapping>(),
+    }
+}
+
+/// Looks up the published name for `(ctrl_pos, channel)` on `r`, or `""` when unpublished.
+pub fn RouterNode.published_name(r: RouterNode, ctrl_pos: Pos3, channel: u8) -> str {
+    for i in 0u64..r.mappings.len() {
+        if r.mappings[i].controller_pos == ctrl_pos && r.mappings[i].channel == channel {
+            return r.mappings[i].published_name.clone()
+        }
+    }
+    ""
+}
+
+/// One placed `xnet:wireless_router`.
+pub struct WirelessRouterNode {
+    /// World coordinate.
+    pub pos: Pos3
+    /// 6-way block facing (`0..=5`).
+    pub facing: u8
+    /// Placing player UUID.
+    pub owner: Uuid128
+    /// When `true`, broadcast channels are public (`owner = zero`).
+    pub public_access: bool
+    /// Stored RF/FE energy.
+    pub energy: i64
+    /// RF/FE received so far during the current server tick.
+    pub recv_this_tick: i64
+    /// Attached routing-cable `BlobId` (`0` when disconnected).
+    pub routing_blob_id: u32
+    /// Cached antenna tier.
+    pub tier: AntennaTier
+    /// Cached antenna range (`-1` invalid, `ANTENNA_RANGE_INF` for dish).
+    pub range: i64
+    /// True when missing a valid antenna stack.
+    pub error: bool
+    /// Last synced `error` blockstate boolean (`255` = unsynced).
+    pub synced_error: u8
+    /// Countdown ticks until next 10-tick broadcast cycle.
+    pub counter: i32
+}
+
+/// Creates a fresh `WirelessRouterNode`.
+pub fn WirelessRouterNode.new(pos: Pos3, facing: u8, owner: Uuid128) -> WirelessRouterNode {
+    WirelessRouterNode {
+        pos: pos,
+        facing: if facing < 6u8 { facing } else { FACE_NORTH },
+        owner: owner,
+        public_access: false,
+        energy: 0i64,
+        recv_this_tick: 0i64,
+        routing_blob_id: 0u32,
+        tier: .Invalid,
+        range: -1i64,
+        error: true,
+        synced_error: 255u8,
+        counter: 1i32,
+    }
+}
+
+/// Returns the effective broadcast owner (`Uuid128.zero()` when `public_access` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn WirelessRouterNode.broadcast_owner(wr: WirelessRouterNode) -> Uuid128 {
+    if wr.public_access { Uuid128.zero() } else { wr.owner }
+}
+
+/// One active wireless channel broadcast record matching upstream `XNetWirelessChannels`.
+pub struct WirelessEntry {
+    /// Published channel name.
+    pub name: str
+    /// Channel type.
+    pub ch_type: ChannelType
+    /// Broadcast owner (`zero` = public).
+    pub owner: Uuid128
+    /// Transmitting `WirelessRouter` coordinate.
+    pub router_pos: Pos3
+    /// Routing blob ID at transmit time.
+    pub routing_blob_id: u32
+    /// Age in ticks since last refresh (expires when `> 40`).
+    pub age: i32
+}
+
+/// SoA/CSR connected-component graph of all XNet cable blobs (rebuilt only when `topo_dirty`).
+pub struct BlobGraphCsr {
+    /// Dense list of active `BlobId`s (index `bi` = `blob_id - 1` during rebuild).
+    pub blob_ids: Vec<u32>
+    /// Color ordinal (`0..=4`) per blob.
+    pub blob_color: Vec<u8>
+    /// Dimension per blob.
+    pub blob_dim: Vec<i32>
+    /// CSR offsets into `consumer_cables` (`len = blob_count + 1`).
+    pub consumer_off: Vec<u32>
+    /// Indices into `XNetWorld.cables` for all connector nodes in each blob.
+    pub consumer_cables: Vec<u32>
+    /// CSR offsets into `ctrl_indices` (`len = blob_count + 1`).
+    pub ctrl_off: Vec<u32>
+    /// Indices into `XNetWorld.controllers` attached to each non-routing blob.
+    pub ctrl_indices: Vec<u32>
+    /// CSR offsets into `router_indices` (`len = blob_count + 1`).
+    pub router_off: Vec<u32>
+    /// Indices into `XNetWorld.routers` attached to each blob (normal or routing).
+    pub router_indices: Vec<u32>
+    /// CSR offsets into `wireless_indices` (`len = blob_count + 1`).
+    pub wireless_off: Vec<u32>
+    /// Indices into `XNetWorld.wireless_routers` attached to each routing blob.
+    pub wireless_indices: Vec<u32>
+    /// Monotonic topology version counter.
+    pub version: u64
+    /// Reusable BFS queue (indices into `XNetWorld.cables`).
+    pub bfs_queue: Vec<u32>
+    /// Reusable visited marks (length = `cables.len()`).
+    pub visited: Vec<u32>
+}
+
+/// Creates an empty `BlobGraphCsr`.
+pub fn BlobGraphCsr.new() -> BlobGraphCsr {
+    let z0: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    z0.push(0u32)
+    let z1: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    z1.push(0u32)
+    let z2: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    z2.push(0u32)
+    let z3: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    z3.push(0u32)
+    BlobGraphCsr {
+        blob_ids: Vec.new<u32>(),
+        blob_color: Vec.new<u8>(),
+        blob_dim: Vec.new<i32>(),
+        consumer_off: move z0,
+        consumer_cables: Vec.new<u32>(),
+        ctrl_off: move z1,
+        ctrl_indices: Vec.new<u32>(),
+        router_off: move z2,
+        router_indices: Vec.new<u32>(),
+        wireless_off: move z3,
+        wireless_indices: Vec.new<u32>(),
+        version: 1u64,
+        bfs_queue: Vec.new<u32>(),
+        visited: Vec.new<u32>(),
+    }
+}
+
+/// Returns the `(start, end)` CSR slice in `consumer_cables` for `blob_id` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn BlobGraphCsr.consumer_span(g: BlobGraphCsr, blob_id: u32) -> (u64, u64) {
+    if blob_id == 0u32 { return (0u64, 0u64) }
+    let bi: u64 = (blob_id - 1u32).to_u64()
+    if bi + 1u64 >= g.consumer_off.len() { return (0u64, 0u64) }
+    (g.consumer_off[bi].to_u64(), g.consumer_off[bi + 1u64].to_u64())
+}
+
+/// Returns the `(start, end)` CSR slice in `ctrl_indices` for `blob_id` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn BlobGraphCsr.ctrl_span(g: BlobGraphCsr, blob_id: u32) -> (u64, u64) {
+    if blob_id == 0u32 { return (0u64, 0u64) }
+    let bi: u64 = (blob_id - 1u32).to_u64()
+    if bi + 1u64 >= g.ctrl_off.len() { return (0u64, 0u64) }
+    (g.ctrl_off[bi].to_u64(), g.ctrl_off[bi + 1u64].to_u64())
+}
+
+/// Returns the `(start, end)` CSR slice in `router_indices` for `blob_id` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn BlobGraphCsr.router_span(g: BlobGraphCsr, blob_id: u32) -> (u64, u64) {
+    if blob_id == 0u32 { return (0u64, 0u64) }
+    let bi: u64 = (blob_id - 1u32).to_u64()
+    if bi + 1u64 >= g.router_off.len() { return (0u64, 0u64) }
+    (g.router_off[bi].to_u64(), g.router_off[bi + 1u64].to_u64())
+}
+
+/// Returns the `(start, end)` CSR slice in `wireless_indices` for `blob_id` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn BlobGraphCsr.wireless_span(g: BlobGraphCsr, blob_id: u32) -> (u64, u64) {
+    if blob_id == 0u32 { return (0u64, 0u64) }
+    let bi: u64 = (blob_id - 1u32).to_u64()
+    if bi + 1u64 >= g.wireless_off.len() { return (0u64, 0u64) }
+    (g.wireless_off[bi].to_u64(), g.wireless_off[bi + 1u64].to_u64())
+}
+
+/// Resolved endpoint reference stored in `TickScratch` (no heap allocation in steady state).
+@derive(Copy, Eq)
+pub struct ResolvedEp {
+    /// Owning controller index in `XNetWorld.controllers` (for remote numbered filter slots!).
+    pub ctrl_idx: u32
+    /// Channel index (`0..=7`) on `ctrl_idx`.
+    pub ch_idx: u8
+    /// Entry index in `controllers[ctrl_idx].channels[ch_idx].connectors`.
+    pub entry_idx: u32
+    /// Connector index in `XNetWorld.cables`.
+    pub cable_idx: u32
+    /// Connector block position.
+    pub conn_pos: Pos3
+    /// Connected target block position.
+    pub target_pos: Pos3
+    /// Direction from connector to target (`0..=5`).
+    pub conn_side: u8
+    /// Effective target face accessed (`facing_override` when advanced, else `opposite(conn_side)`).
+    pub access_face: u8
+    /// Whether the connector is an Advanced Connector.
+    pub advanced: bool
+    /// Sort priority (descending).
+    pub priority: i32
+    /// Effective rate (for energy/fluid).
+    pub rate: i64
+    /// Whether this endpoint came from a remote routed/wireless channel.
+    pub routed: bool
+}
+
+/// Pre-allocated reusable scratch buffers for zero-allocation steady-state channel ticking.
+pub struct TickScratch {
+    /// Resolved extractors / sensors for the active channel.
+    pub extractors: Vec<ResolvedEp>
+    /// Resolved consumers / outputs for the active channel (sorted by descending priority).
+    pub consumers: Vec<ResolvedEp>
+    /// Per-consumer full flag (item channel).
+    pub consumer_full: Vec<bool>
+    /// Energy producer `(cable_idx, available_from_buf, ep_idx)` scratch.
+    pub energy_src_cable: Vec<u32>
+    /// Energy amount reserved from each producer in `energy_src_cable`.
+    pub energy_src_amt: Vec<i64>
+    /// Remaining buffered energy tracked per `(cable_idx)` during one energy tick.
+    pub energy_seen_cable: Vec<u32>
+    /// Remaining energy paired with `energy_seen_cable`.
+    pub energy_seen_rem: Vec<i64>
+    /// Visited `(ctrl_idx, ch_idx)` pairs packed as `(ctrl_idx << 3) | ch_idx` for router loop prevention.
+    pub visited_ch: Vec<u32>
+    /// Visited router indices for loop prevention.
+    pub visited_routers: Vec<u32>
+    /// Non-empty slot indices for `ExtractMode.Rnd`.
+    pub rnd_slots: Vec<u16>
+}
+
+/// Creates a `TickScratch` with modest initial capacity.
+pub fn TickScratch.new() -> TickScratch {
+    TickScratch {
+        extractors: Vec.with_capacity<ResolvedEp>(64u64),
+        consumers: Vec.with_capacity<ResolvedEp>(64u64),
+        consumer_full: Vec.with_capacity<bool>(64u64),
+        energy_src_cable: Vec.with_capacity<u32>(32u64),
+        energy_src_amt: Vec.with_capacity<i64>(32u64),
+        energy_seen_cable: Vec.with_capacity<u32>(32u64),
+        energy_seen_rem: Vec.with_capacity<i64>(32u64),
+        visited_ch: Vec.with_capacity<u32>(32u64),
+        visited_routers: Vec.with_capacity<u32>(16u64),
+        rnd_slots: Vec.with_capacity<u16>(64u64),
+    }
+}
+
+/// One row displayed in `GuiController`'s connected-block matrix.
+pub struct ConnectedBlockView {
+    /// Connected block coordinate and face facing the connector.
+    pub sided_pos: SidedPos
+    /// Connector coordinate.
+    pub conn_pos: Pos3
+    /// Connector `ConsumerId`.
+    pub consumer_id: u32
+    /// Direction from connector toward `sided_pos.pos`.
+    pub conn_side: u8
+    /// True when the connector is an Advanced Connector.
+    pub advanced: bool
+    /// Block registry ID (`"ns:path"`).
+    pub block_id: str
+    /// Item hash for rendering the block icon.
+    pub icon_hash: u64
+    /// Display name of the connected block.
+    pub block_name: str
+    /// User-assigned connector name (may be empty).
+    pub conn_name: str
+}
+
+/// One row displayed in `GuiRouter`'s Local or Remote Channels list.
+pub struct RouterChannelView {
+    /// Local channel name on the owning controller.
+    pub channel_name: str
+    /// Published name on the router (`""` when unpublished).
+    pub published_name: str
+    /// Owning controller position.
+    pub controller_pos: Pos3
+    /// Channel index (`0..=7`).
+    pub index: u8
+    /// Channel type.
+    pub ch_type: ChannelType
+    /// True when reached over a Wireless Router (shows wireless badge).
+    pub wireless: bool
+}
+
+/// Complete authoritative XNet world state.
+pub struct XNetWorld {
+    /// Active configuration.
+    pub config: XNetConfig
+    /// Item and fluid catalog.
+    pub catalog: ItemCatalog
+    /// Blood-range `MCP1` component intern table.
+    pub components: component.ComponentInternTable
+    /// All placed cables, connectors, and advanced connectors (including facaded ones).
+    pub cables: Vec<CableNode>
+    /// `pos -> index in cables`.
+    pub cable_by_pos: Map<Pos3, u32>
+    /// `consumer_id -> index in cables`.
+    pub cable_by_consumer: Map<u32, u32>
+    /// All placed controllers.
+    pub controllers: Vec<ControllerNode>
+    /// `pos -> index in controllers`.
+    pub ctrl_by_pos: Map<Pos3, u32>
+    /// All placed routers.
+    pub routers: Vec<RouterNode>
+    /// `pos -> index in routers`.
+    pub router_by_pos: Map<Pos3, u32>
+    /// All placed wireless routers.
+    pub wireless_routers: Vec<WirelessRouterNode>
+    /// `pos -> index in wireless_routers`.
+    pub wr_by_pos: Map<Pos3, u32>
+    /// Active wireless channel transmissions.
+    pub wireless: Vec<WirelessEntry>
+    /// Monotonic wireless channel version.
+    pub wireless_version: u64
+    /// Countdown for the 10-tick wireless expiry sweep.
+    pub wireless_tick_cnt: i32
+    /// Next `NetworkId` counter (`>= 1`).
+    pub next_network_id: u32
+    /// Next `ConsumerId` counter (`>= 1`).
+    pub next_consumer_id: u32
+    /// SoA/CSR connected-component graph.
+    pub graph: BlobGraphCsr
+    /// True when topology must be rebuilt before the next tick/query.
+    pub topo_dirty: bool
+    /// Reusable channel-tick scratch buffers.
+    pub scratch: TickScratch
+    /// PRNG state for `ExtractMode.Rnd`.
+    pub rng_state: u64
+    /// True when persistent state changed since last save.
+    pub dirty: bool
+    /// Monotonic revision bumped on any config/channel/connector/topology mutation (for GUI refresh).
+    pub rev: u64
+    /// Cached `item_hash -> tag_hashes` for `tags_mode` filtering (populated lazily, cleared on reload).
+    pub tag_cache: Map<u64, Vec<u64>>
+}
+
+/// Creates a fresh empty `XNetWorld`.
+pub fn XNetWorld.new() -> XNetWorld {
+    XNetWorld {
+        config: XNetConfig.defaults(),
+        catalog: ItemCatalog.new(),
+        components: component.ComponentInternTable.new_blood_range(),
+        cables: Vec.new<CableNode>(),
+        cable_by_pos: Map.new<Pos3, u32>(),
+        cable_by_consumer: Map.new<u32, u32>(),
+        controllers: Vec.new<ControllerNode>(),
+        ctrl_by_pos: Map.new<Pos3, u32>(),
+        routers: Vec.new<RouterNode>(),
+        router_by_pos: Map.new<Pos3, u32>(),
+        wireless_routers: Vec.new<WirelessRouterNode>(),
+        wr_by_pos: Map.new<Pos3, u32>(),
+        wireless: Vec.new<WirelessEntry>(),
+        wireless_version: 1u64,
+        wireless_tick_cnt: WIRELESS_TICK_INTERVAL,
+        next_network_id: 1u32,
+        next_consumer_id: 1u32,
+        graph: BlobGraphCsr.new(),
+        topo_dirty: false,
+        scratch: TickScratch.new(),
+        rng_state: 0x584E_4554_2641_0001u64,
+        dirty: false,
+        rev: 1u64,
+        tag_cache: Map.new<u64, Vec<u64>>(),
+    }
+}
+
+/// Clears all world-specific nodes while keeping `config` and `catalog`.
+pub fn XNetWorld.clear_world_data(mut w: XNetWorld) {
+    w.components = component.ComponentInternTable.new_blood_range()
+    w.cables.clear()
+    w.cable_by_pos = Map.new<Pos3, u32>()
+    w.cable_by_consumer = Map.new<u32, u32>()
+    w.controllers.clear()
+    w.ctrl_by_pos = Map.new<Pos3, u32>()
+    w.routers.clear()
+    w.router_by_pos = Map.new<Pos3, u32>()
+    w.wireless_routers.clear()
+    w.wr_by_pos = Map.new<Pos3, u32>()
+    w.wireless.clear()
+    w.wireless_version = 1u64
+    w.wireless_tick_cnt = WIRELESS_TICK_INTERVAL
+    w.next_network_id = 1u32
+    w.next_consumer_id = 1u32
+    w.graph = BlobGraphCsr.new()
+    w.topo_dirty = false
+    w.dirty = false
+    w.rev += 1u64
+    w.tag_cache = Map.new<u64, Vec<u64>>()
+}
+
+/// Rebuilds all `*_by_pos` and `cable_by_consumer` lookup maps from the dense node vectors.
+pub fn XNetWorld.rebuild_indices(mut w: XNetWorld) {
+    w.cable_by_pos = Map.new<Pos3, u32>()
+    w.cable_by_consumer = Map.new<u32, u32>()
+    for i in 0u64..w.cables.len() {
+        let iu: u32 = i.to_u32()
+        w.cable_by_pos.insert(w.cables[i].pos, iu)
+        if w.cables[i].consumer_id != 0u32 {
+            w.cable_by_consumer.insert(w.cables[i].consumer_id, iu)
+        }
+    }
+    w.ctrl_by_pos = Map.new<Pos3, u32>()
+    for i in 0u64..w.controllers.len() {
+        w.ctrl_by_pos.insert(w.controllers[i].pos, i.to_u32())
+    }
+    w.router_by_pos = Map.new<Pos3, u32>()
+    for i in 0u64..w.routers.len() {
+        w.router_by_pos.insert(w.routers[i].pos, i.to_u32())
+    }
+    w.wr_by_pos = Map.new<Pos3, u32>()
+    for i in 0u64..w.wireless_routers.len() {
+        w.wr_by_pos.insert(w.wireless_routers[i].pos, i.to_u32())
+    }
+}
+
+/// Allocates a fresh unique `NetworkId`.
+@budget(max_heap_allocs: 0)
+pub fn XNetWorld.alloc_network_id(mut w: XNetWorld) -> u32 {
+    let id: u32 = w.next_network_id
+    w.next_network_id = if id < 0xFFFF_FFFEu32 { id + 1u32 } else { 1u32 }
+    id
+}
+
+/// Allocates a fresh unique `ConsumerId`, or reuses `preferred` if non-zero and not currently placed.
+@budget(max_heap_allocs: 0)
+pub fn XNetWorld.alloc_consumer_id(mut w: XNetWorld, preferred: u32) -> u32 {
+    if preferred != 0u32 && !w.cable_by_consumer.contains(preferred) {
+        if preferred >= w.next_consumer_id && preferred < 0xFFFF_FFFEu32 {
+            w.next_consumer_id = preferred + 1u32
+        }
+        return preferred
+    }
+    let id: u32 = w.next_consumer_id
+    while id == 0u32 || w.cable_by_consumer.contains(id) {
+        id = if id < 0xFFFF_FFFEu32 { id + 1u32 } else { 1u32 }
+    }
+    w.next_consumer_id = if id < 0xFFFF_FFFEu32 { id + 1u32 } else { 1u32 }
+    id
+}

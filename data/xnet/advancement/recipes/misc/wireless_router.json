@@ -1,0 +1,32 @@
+{
+  "parent": "minecraft:recipes/root",
+  "criteria": {
+    "frame": {
+      "conditions": {
+        "items": [
+          {
+            "items": "#c:machine_frames"
+          }
+        ]
+      },
+      "trigger": "minecraft:inventory_changed"
+    },
+    "has_the_recipe": {
+      "conditions": {
+        "recipes": "xnet:wireless_router"
+      },
+      "trigger": "minecraft:recipe_unlocked"
+    }
+  },
+  "requirements": [
+    [
+      "has_the_recipe",
+      "frame"
+    ]
+  ],
+  "rewards": {
+    "recipes": [
+      "xnet:wireless_router"
+    ]
+  }
+}

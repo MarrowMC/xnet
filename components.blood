@@ -1,0 +1,857 @@
+namespace xnet
+
+// Shared binary codecs for `ConnEntry` / `ChannelInfo` / `FilterModuleData` and
+// canonical unwrapped `MCP1` item-component helpers (`minecraft:custom_data["marrow:mcp1"]`).
+
+/// `MCP1` key: mimicked `BlockState` string on `xnet:facade`.
+pub const COMP_MIMIC_DATA: str = "xnet:mimic_data"
+/// `MCP1` key: Marrow `marrow:retextured` full-block mimic item model override (`"ns:block"`).
+pub const COMP_MARROW_MIMIC: str = "marrow:mimic"
+/// `MCP1` key: persistent `ConsumerId` on dropped connectors.
+pub const COMP_CABLE_ITEM_DATA: str = "xnet:cable_item_data"
+/// `MCP1` key: connector `name`, `enabled_mask`, and buffered `energy`.
+pub const COMP_CONNECTOR_DATA: str = "xnet:connector_data"
+/// `MCP1` key: controller channels, connectors, colors, and 4 filter module slots.
+pub const COMP_CONTROLLER_DATA: str = "xnet:controller_data"
+/// `MCP1` key: router published channel mappings.
+pub const COMP_ROUTER_DATA: str = "xnet:router_data"
+/// `MCP1` key: wireless router `public_access` flag.
+pub const COMP_WIRELESS_DATA: str = "xnet:wireless_router_data"
+/// `MCP1` key: standalone `xnet:filter_module` payload.
+pub const COMP_FILTER_MODULE: str = "xnet:filter_module_data"
+/// `MCP1` key: canonical 8-byte/9-byte stored RF/FE energy (`marrow:energy`).
+pub const COMP_ENERGY: str = "marrow:energy"
+
+/// Simple bounds-checked cursor for fail-closed binary decoding.
+@derive(Copy, Eq)
+pub struct BinCursor {
+    /// Current byte offset.
+    pub pos: u64
+}
+
+/// Reads a `u8` from `src` at `c`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u8(src: [u8], mut c: BinCursor) -> Option<u8> {
+    if c.pos >= src.len() { return .None }
+    let v: u8 = src[c.pos]
+    c.pos += 1u64
+    .Some(v)
+}
+
+/// Reads a `bool` (`0` or `1` only; rejects other bytes).
+@budget(max_heap_allocs: 0)
+pub fn rd_bool(src: [u8], mut c: BinCursor) -> Option<bool> {
+    let .Some(v) = rd_u8(src, mut c) else { return .None }
+    if v == 0u8 { .Some(false) } else if v == 1u8 { .Some(true) } else { .None }
+}
+
+/// Reads a little-endian `u16`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u16(src: [u8], mut c: BinCursor) -> Option<u16> {
+    if src.len() - c.pos < 2u64 { return .None }
+    let v: u16 = wire.get_u16_le(src, c.pos)
+    c.pos += 2u64
+    .Some(v)
+}
+
+/// Reads a little-endian `u32`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u32(src: [u8], mut c: BinCursor) -> Option<u32> {
+    if src.len() - c.pos < 4u64 { return .None }
+    let v: u32 = wire.get_u32_le(src, c.pos)
+    c.pos += 4u64
+    .Some(v)
+}
+
+/// Reads a little-endian `i32`.
+@budget(max_heap_allocs: 0)
+pub fn rd_i32(src: [u8], mut c: BinCursor) -> Option<i32> {
+    if src.len() - c.pos < 4u64 { return .None }
+    let v: i32 = wire.get_i32_le(src, c.pos)
+    c.pos += 4u64
+    .Some(v)
+}
+
+/// Reads a little-endian `u64`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u64(src: [u8], mut c: BinCursor) -> Option<u64> {
+    if src.len() - c.pos < 8u64 { return .None }
+    let v: u64 = wire.get_u64_le(src, c.pos)
+    c.pos += 8u64
+    .Some(v)
+}
+
+/// Reads a little-endian `i64`.
+@budget(max_heap_allocs: 0)
+pub fn rd_i64(src: [u8], mut c: BinCursor) -> Option<i64> {
+    if src.len() - c.pos < 8u64 { return .None }
+    let v: i64 = wire.get_i64_le(src, c.pos)
+    c.pos += 8u64
+    .Some(v)
+}
+
+/// Writes a `u16`-length-prefixed UTF-8 string (truncated safely to `max_len`).
+pub fn wr_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let cap: u64 = if max_len > 65535u64 { 65535u64 } else { max_len }
+    let t: str = truncate_utf8(s, cap)
+    let raw: [u8] = t
+    b.push_u16_le(raw.len().to_u16())
+    b.push_bytes(raw)
+}
+
+/// Reads a `u16`-length-prefixed UTF-8 string bounded by `max_len`.
+pub fn rd_str(src: [u8], mut c: BinCursor, max_len: u64) -> Option<str> {
+    let .Some(ln_u16) = rd_u16(src, mut c) else { return .None }
+    let ln: u64 = ln_u16.to_u64()
+    if ln > max_len || src.len() - c.pos < ln { return .None }
+    let sl: [u8] = src[c.pos..(c.pos + ln)]
+    if !std.bytes.is_valid_utf8(sl) { return .None }
+    c.pos += ln
+    .Some(std.text.from_utf8_slice(sl) ?? "")
+}
+
+/// Writes a `Pos3` (16 bytes LE).
+pub fn wr_pos3(mut b: std.bytes.Bytes, p: Pos3) {
+    let tmp: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut tmp, 0u64, p.dim)
+    wire.put_i32_le(mut tmp, 4u64, p.x)
+    wire.put_i32_le(mut tmp, 8u64, p.y)
+    wire.put_i32_le(mut tmp, 12u64, p.z)
+    b.push_bytes(tmp)
+}
+
+/// Reads a `Pos3` (16 bytes LE).
+@budget(max_heap_allocs: 0)
+pub fn rd_pos3(src: [u8], mut c: BinCursor) -> Option<Pos3> {
+    let .Some(d) = rd_i32(src, mut c) else { return .None }
+    let .Some(x) = rd_i32(src, mut c) else { return .None }
+    let .Some(y) = rd_i32(src, mut c) else { return .None }
+    let .Some(z) = rd_i32(src, mut c) else { return .None }
+    .Some(pos3(d, x, y, z))
+}
+
+/// Writes a little-endian `i32`.
+pub fn wr_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes a little-endian `i64`.
+pub fn wr_i64(mut b: std.bytes.Bytes, v: i64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes an `ItemKey` (12 bytes LE).
+pub fn wr_item_key(mut b: std.bytes.Bytes, k: ItemKey) {
+    if !ItemKey.is_valid(k) {
+        b.push_u64_le(0u64)
+        b.push_u32_le(0u32)
+    } else {
+        b.push_u64_le(k.hash)
+        b.push_u32_le(k.meta_id)
+    }
+}
+
+/// Reads an `ItemKey` (12 bytes LE), rejecting `META_ID_INVALID` and `(0, non-zero)`.
+@budget(max_heap_allocs: 0)
+pub fn rd_item_key(src: [u8], mut c: BinCursor) -> Option<ItemKey> {
+    let .Some(h) = rd_u64(src, mut c) else { return .None }
+    let .Some(m) = rd_u32(src, mut c) else { return .None }
+    if m == META_ID_INVALID { return .None }
+    if h == 0u64 && m != 0u32 { return .None }
+    .Some(ItemKey { hash: h, meta_id: m })
+}
+
+/// Writes an `ItemStack` (20 bytes LE).
+pub fn wr_item_stack(mut b: std.bytes.Bytes, s: ItemStack) {
+    if ItemStack.is_empty(s) || !ItemKey.is_valid(s.key) {
+        wr_item_key(mut b, ItemKey.empty())
+        wr_i64(mut b, 0i64)
+    } else {
+        wr_item_key(mut b, s.key)
+        wr_i64(mut b, s.count)
+    }
+}
+
+/// Reads an `ItemStack` (20 bytes LE), rejecting negative counts or poisoned `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn rd_item_stack(src: [u8], mut c: BinCursor) -> Option<ItemStack> {
+    let .Some(k) = rd_item_key(src, mut c) else { return .None }
+    let .Some(cnt) = rd_i64(src, mut c) else { return .None }
+    if cnt < 0i64 { return .None }
+    if k.hash == 0u64 || cnt == 0i64 { return .Some(ItemStack.empty()) }
+    .Some(ItemStack { key: k, count: cnt })
+}
+
+/// Encodes a `ConnEntry` into `b`.
+pub fn wr_conn_entry(mut b: std.bytes.Bytes, e: ConnEntry) {
+    b.push_u32_le(e.consumer_id)
+    b.push_byte(e.side)
+    b.push_byte(RsMode.to_u8(e.base.rs_mode))
+    for i in 0u64..4u64 { b.push_byte(e.base.colors[i]) }
+    b.push_byte(e.base.facing_override)
+    b.push_u32_le(e.base.prev_pulse)
+    match e.kind {
+        .Item { s } => {
+            b.push_byte(1u8)
+            b.push_byte(InsExtMode.to_u8(s.mode))
+            b.push_byte(ExtractMode.to_u8(s.extract_mode))
+            b.push_byte(StackMode.to_u8(s.stack_mode))
+            b.push_byte(s.speed)
+            b.push_byte(if s.filter_index < 0i8 { 0u8 } else { s.filter_index.to_u8() })
+            let fl: u8 = (if s.tags_mode { 1u8 } else { 0u8 })
+                | (if s.meta_mode { 2u8 } else { 0u8 })
+                | (if s.nbt_mode { 4u8 } else { 0u8 })
+                | (if s.blacklist { 8u8 } else { 0u8 })
+            b.push_byte(fl)
+            wr_i32(mut b, s.priority)
+            wr_i32(mut b, s.count)
+            wr_i32(mut b, s.extract_amount)
+            b.push_u32_le(s.extract_cursor)
+            // Compact bitmask for the 18 ghost filter slots.
+            let mask: u32 = 0u32
+            for i in 0u64..ITEM_FILTER_SIZE {
+                if ItemKey.is_valid(s.filters[i]) { mask = mask | (1u32 << i.to_u32()) }
+            }
+            b.push_u32_le(mask)
+            for i in 0u64..ITEM_FILTER_SIZE {
+                if (mask & (1u32 << i.to_u32())) != 0u32 {
+                    wr_item_key(mut b, s.filters[i])
+                }
+            }
+        },
+        .Fluid { s } => {
+            b.push_byte(2u8)
+            b.push_byte(InsExtMode.to_u8(s.mode))
+            b.push_byte(s.speed)
+            wr_i32(mut b, s.priority)
+            wr_i32(mut b, s.rate)
+            wr_i32(mut b, s.minmax)
+            wr_item_key(mut b, s.filter)
+        },
+        .Energy { s } => {
+            b.push_byte(3u8)
+            b.push_byte(InsExtMode.to_u8(s.mode))
+            wr_i32(mut b, s.priority)
+            wr_i32(mut b, s.rate)
+            wr_i32(mut b, s.minmax)
+        },
+        .Logic { s } => {
+            b.push_byte(4u8)
+            b.push_byte(LogicMode.to_u8(s.mode))
+            b.push_u16_le(s.color_mask)
+            for i in 0u64..LOGIC_SENSORS {
+                let sn: RsSensor = s.sensors[i]
+                b.push_byte(SensorMode.to_u8(sn.mode))
+                b.push_byte(Operator.to_u8(sn.op))
+                b.push_byte(sn.output_color)
+                wr_i32(mut b, sn.amount)
+                wr_item_key(mut b, sn.filter)
+            }
+            let o: RsOutput = s.output
+            b.push_byte(LogicFilter.to_u8(o.filter))
+            b.push_byte(o.in1)
+            b.push_byte(o.in2)
+            b.push_byte(o.redstone_out)
+            let ofl: u8 = (if o.impulse { 1u8 } else { 0u8 })
+                | (if o.flip_flop { 2u8 } else { 0u8 })
+                | (if o.last_input_true { 4u8 } else { 0u8 })
+            b.push_byte(ofl)
+            wr_i32(mut b, o.impulse_duration)
+            wr_i32(mut b, o.counting_holder)
+            wr_i32(mut b, o.ticks_holder)
+            wr_i32(mut b, o.impulse_remaining)
+            wr_i32(mut b, o.counting_current)
+            wr_i32(mut b, o.ticks_current)
+        },
+    }
+}
+
+/// Decodes a `ConnEntry` fail-closed from `src` at `c`.
+pub fn rd_conn_entry(src: [u8], mut c: BinCursor) -> Option<ConnEntry> {
+    let .Some(cid) = rd_u32(src, mut c) else { return .None }
+    let .Some(side) = rd_u8(src, mut c) else { return .None }
+    if side >= 6u8 { return .None }
+    let .Some(rs_u) = rd_u8(src, mut c) else { return .None }
+    let .Some(rs_mode) = RsMode.from_u8(rs_u) else { return .None }
+    let cols: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        let .Some(cv) = rd_u8(src, mut c) else { return .None }
+        if cv >= LOGIC_COLOR_COUNT { return .None }
+        cols[i] = cv
+    }
+    let .Some(fov) = rd_u8(src, mut c) else { return .None }
+    if fov >= 6u8 && fov != FACE_NONE { return .None }
+    let .Some(pp) = rd_u32(src, mut c) else { return .None }
+    let base: BaseConnSettings = BaseConnSettings {
+        rs_mode: rs_mode,
+        colors: cols,
+        facing_override: fov,
+        prev_pulse: pp,
+    }
+    let .Some(tag) = rd_u8(src, mut c) else { return .None }
+    if tag == 1u8 {
+        let .Some(mu) = rd_u8(src, mut c) else { return .None }
+        let .Some(mode) = InsExtMode.from_u8(mu) else { return .None }
+        let .Some(eu) = rd_u8(src, mut c) else { return .None }
+        let .Some(em) = ExtractMode.from_u8(eu) else { return .None }
+        let .Some(su) = rd_u8(src, mut c) else { return .None }
+        let .Some(sm) = StackMode.from_u8(su) else { return .None }
+        let .Some(spd) = rd_u8(src, mut c) else { return .None }
+        if spd == 0u8 || spd > 40u8 { return .None }
+        let .Some(fi_u) = rd_u8(src, mut c) else { return .None }
+        if fi_u > 4u8 { return .None }
+        let fi: i8 = if fi_u == 0u8 { -1i8 } else { fi_u.to_i8() }
+        let .Some(fl) = rd_u8(src, mut c) else { return .None }
+        if (fl & 0xF0u8) != 0u8 { return .None }
+        let .Some(pri) = rd_i32(src, mut c) else { return .None }
+        let .Some(cnt) = rd_i32(src, mut c) else { return .None }
+        let .Some(ea) = rd_i32(src, mut c) else { return .None }
+        let .Some(cur) = rd_u32(src, mut c) else { return .None }
+        let .Some(mask) = rd_u32(src, mut c) else { return .None }
+        if (mask & 0xFFFC_0000u32) != 0u32 { return .None }
+        let flts: [ItemKey; 18] = [ItemKey.empty(); 18]
+        for i in 0u64..ITEM_FILTER_SIZE {
+            if (mask & (1u32 << i.to_u32())) != 0u32 {
+                let .Some(k) = rd_item_key(src, mut c) else { return .None }
+                flts[i] = k
+            }
+        }
+        let s: ItemConnSettings = ItemConnSettings {
+            mode: mode, extract_mode: em, stack_mode: sm, speed: spd, filter_index: fi,
+            tags_mode: (fl & 1u8) != 0u8, meta_mode: (fl & 2u8) != 0u8,
+            nbt_mode: (fl & 4u8) != 0u8, blacklist: (fl & 8u8) != 0u8,
+            priority: pri, count: cnt, extract_amount: ea, filters: flts, extract_cursor: cur,
+        }
+        return .Some(ConnEntry { consumer_id: cid, side: side, base: base, kind: .Item { s: s } })
+    } else if tag == 2u8 {
+        let .Some(mu) = rd_u8(src, mut c) else { return .None }
+        let .Some(mode) = InsExtMode.from_u8(mu) else { return .None }
+        let .Some(spd) = rd_u8(src, mut c) else { return .None }
+        if spd == 0u8 || spd > 40u8 { return .None }
+        let .Some(pri) = rd_i32(src, mut c) else { return .None }
+        let .Some(rate) = rd_i32(src, mut c) else { return .None }
+        let .Some(mm) = rd_i32(src, mut c) else { return .None }
+        let .Some(flt) = rd_item_key(src, mut c) else { return .None }
+        let s: FluidConnSettings = FluidConnSettings { mode: mode, speed: spd, priority: pri, rate: rate, minmax: mm, filter: flt }
+        return .Some(ConnEntry { consumer_id: cid, side: side, base: base, kind: .Fluid { s: s } })
+    } else if tag == 3u8 {
+        let .Some(mu) = rd_u8(src, mut c) else { return .None }
+        let .Some(mode) = InsExtMode.from_u8(mu) else { return .None }
+        let .Some(pri) = rd_i32(src, mut c) else { return .None }
+        let .Some(rate) = rd_i32(src, mut c) else { return .None }
+        let .Some(mm) = rd_i32(src, mut c) else { return .None }
+        let s: EnergyConnSettings = EnergyConnSettings { mode: mode, priority: pri, rate: rate, minmax: mm }
+        return .Some(ConnEntry { consumer_id: cid, side: side, base: base, kind: .Energy { s: s } })
+    } else if tag == 4u8 {
+        let .Some(mu) = rd_u8(src, mut c) else { return .None }
+        let .Some(mode) = LogicMode.from_u8(mu) else { return .None }
+        let .Some(cm) = rd_u16(src, mut c) else { return .None }
+        let sensors: [RsSensor; 4] = [RsSensor.defaults(); 4]
+        for i in 0u64..LOGIC_SENSORS {
+            let .Some(smu) = rd_u8(src, mut c) else { return .None }
+            let .Some(sm) = SensorMode.from_u8(smu) else { return .None }
+            let .Some(opu) = rd_u8(src, mut c) else { return .None }
+            let .Some(op) = Operator.from_u8(opu) else { return .None }
+            let .Some(oc) = rd_u8(src, mut c) else { return .None }
+            if oc >= LOGIC_COLOR_COUNT { return .None }
+            let .Some(amt) = rd_i32(src, mut c) else { return .None }
+            let .Some(flt) = rd_item_key(src, mut c) else { return .None }
+            sensors[i] = RsSensor { mode: sm, op: op, amount: amt, output_color: oc, filter: flt }
+        }
+        let .Some(lfu) = rd_u8(src, mut c) else { return .None }
+        let .Some(lf) = LogicFilter.from_u8(lfu) else { return .None }
+        let .Some(in1) = rd_u8(src, mut c) else { return .None }
+        let .Some(in2) = rd_u8(src, mut c) else { return .None }
+        let .Some(rso) = rd_u8(src, mut c) else { return .None }
+        if in1 >= LOGIC_COLOR_COUNT || in2 >= LOGIC_COLOR_COUNT || rso > 15u8 { return .None }
+        let .Some(ofl) = rd_u8(src, mut c) else { return .None }
+        if (ofl & 0xF8u8) != 0u8 { return .None }
+        let .Some(id) = rd_i32(src, mut c) else { return .None }
+        let .Some(ch) = rd_i32(src, mut c) else { return .None }
+        let .Some(th) = rd_i32(src, mut c) else { return .None }
+        let .Some(ir) = rd_i32(src, mut c) else { return .None }
+        let .Some(cc) = rd_i32(src, mut c) else { return .None }
+        let .Some(tc) = rd_i32(src, mut c) else { return .None }
+        let out: RsOutput = RsOutput {
+            filter: lf, in1: in1, in2: in2, redstone_out: rso,
+            impulse: (ofl & 1u8) != 0u8,
+            impulse_duration: clamp_i32(id, 1i32, 9999i32),
+            counting_holder: clamp_i32(ch, 0i32, 1_000_000_000i32),
+            ticks_holder: clamp_i32(th, 5i32, 1_000_000_000i32),
+            flip_flop: (ofl & 2u8) != 0u8,
+            last_input_true: (ofl & 4u8) != 0u8,
+            impulse_remaining: clamp_i32(ir, 0i32, 9999i32),
+            counting_current: clamp_i32(cc, 0i32, 1_000_000_000i32),
+            ticks_current: clamp_i32(tc, 0i32, 1_000_000_000i32),
+        }
+        let s: LogicConnSettings = LogicConnSettings { mode: mode, sensors: sensors, output: out, color_mask: cm }
+        return .Some(ConnEntry { consumer_id: cid, side: side, base: base, kind: .Logic { s: s } })
+    }
+    .None
+}
+
+/// Returns `true` when `e.kind` matches `ch_type`.
+@budget(max_heap_allocs: 0)
+pub fn conn_entry_matches_type(e: ConnEntry, ch_type: ChannelType) -> bool {
+    match e.kind {
+        .Item { .. } => ch_type == .Item,
+        .Fluid { .. } => ch_type == .Fluid,
+        .Energy { .. } => ch_type == .Energy,
+        .Logic { .. } => ch_type == .Logic,
+    }
+}
+
+/// Encodes a `ChannelInfo` into `b`.
+pub fn wr_channel(mut b: std.bytes.Bytes, ch: ChannelInfo) {
+    b.push_byte(ChannelType.to_u8(ch.ch_type))
+    if ch.ch_type == .None { return }
+    b.push_byte(if ch.enabled { 1u8 } else { 0u8 })
+    b.push_byte(ChannelMode.to_u8(ch.mode))
+    wr_i32(mut b, ch.delay)
+    b.push_u32_le(ch.rr_offset)
+    b.push_u16_le(ch.colors)
+    wr_str(mut b, ch.name, MAX_NAME_BYTES)
+    let n: u64 = if ch.connectors.len() > MAX_CONNS_PER_CHANNEL { MAX_CONNS_PER_CHANNEL } else { ch.connectors.len() }
+    b.push_u32_le(n.to_u32())
+    for i in 0u64..n {
+        wr_conn_entry(mut b, ch.connectors[i])
+    }
+}
+
+/// Decodes a `ChannelInfo` fail-closed from `src` at `c`.
+pub fn rd_channel(src: [u8], mut c: BinCursor) -> Option<ChannelInfo> {
+    let .Some(tu) = rd_u8(src, mut c) else { return .None }
+    let .Some(ct) = ChannelType.from_u8(tu) else { return .None }
+    if ct == .None { return .Some(ChannelInfo.empty()) }
+    let .Some(en) = rd_bool(src, mut c) else { return .None }
+    let .Some(mu) = rd_u8(src, mut c) else { return .None }
+    let .Some(mode) = ChannelMode.from_u8(mu) else { return .None }
+    let .Some(delay) = rd_i32(src, mut c) else { return .None }
+    let .Some(rr) = rd_u32(src, mut c) else { return .None }
+    let .Some(cols) = rd_u16(src, mut c) else { return .None }
+    let .Some(name) = rd_str(src, mut c, MAX_NAME_BYTES) else { return .None }
+    let .Some(n_u32) = rd_u32(src, mut c) else { return .None }
+    let n: u64 = n_u32.to_u64()
+    if n > MAX_CONNS_PER_CHANNEL { return .None }
+    let conns: Vec<ConnEntry> = Vec.with_capacity<ConnEntry>(n)
+    for _i in 0u64..n {
+        let .Some(e) = rd_conn_entry(src, mut c) else { return .None }
+        if !conn_entry_matches_type(e, ct) { return .None }
+        conns.push(e)
+    }
+    .Some(ChannelInfo {
+        ch_type: ct,
+        name: move name,
+        enabled: en,
+        mode: mode,
+        delay: clamp_i32(delay, 0i32, 1200i32),
+        rr_offset: rr,
+        colors: cols,
+        connectors: move conns,
+    })
+}
+
+/// Encodes `FilterModuleData` into compact binary bytes.
+pub fn encode_filter_module(d: FilterModuleData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(1u8)
+    let fl: u8 = (if d.blacklist { 1u8 } else { 0u8 })
+        | (if d.damage { 2u8 } else { 0u8 })
+        | (if d.components { 4u8 } else { 0u8 })
+        | (if d.mod_mode { 8u8 } else { 0u8 })
+    b.push_byte(fl)
+    let mask: u32 = 0u32
+    for i in 0u64..FILTER_MODULE_SLOTS {
+        if ItemKey.is_valid(d.slots[i]) { mask = mask | (1u32 << i.to_u32()) }
+    }
+    b.push_u32_le(mask)
+    for i in 0u64..FILTER_MODULE_SLOTS {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            wr_item_key(mut b, d.slots[i])
+        }
+    }
+    let tn: u64 = if d.tags.len() > FILTER_MODULE_MAX_TAGS { FILTER_MODULE_MAX_TAGS } else { d.tags.len() }
+    b.push_u16_le(tn.to_u16())
+    for i in 0u64..tn {
+        wr_str(mut b, d.tags[i], MAX_ID_BYTES)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `FilterModuleData` fail-closed.
+pub fn decode_filter_module(src: [u8]) -> Option<FilterModuleData> {
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(ver) = rd_u8(src, mut c) else { return .None }
+    if ver != 1u8 { return .None }
+    let .Some(fl) = rd_u8(src, mut c) else { return .None }
+    if (fl & 0xF0u8) != 0u8 { return .None }
+    let .Some(mask) = rd_u32(src, mut c) else { return .None }
+    if (mask & 0xC000_0000u32) != 0u32 { return .None }
+    let slots: [ItemKey; 30] = [ItemKey.empty(); 30]
+    for i in 0u64..FILTER_MODULE_SLOTS {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            let .Some(k) = rd_item_key(src, mut c) else { return .None }
+            slots[i] = k
+        }
+    }
+    let .Some(tn_u) = rd_u16(src, mut c) else { return .None }
+    let tn: u64 = tn_u.to_u64()
+    if tn > FILTER_MODULE_MAX_TAGS { return .None }
+    let tags: Vec<str> = Vec.with_capacity<str>(tn)
+    for _i in 0u64..tn {
+        let .Some(t) = rd_str(src, mut c, MAX_ID_BYTES) else { return .None }
+        if !t.is_empty() { tags.push(move t) }
+    }
+    if c.pos != src.len() { return .None }
+    .Some(FilterModuleData {
+        slots: slots,
+        tags: move tags,
+        blacklist: (fl & 1u8) != 0u8,
+        damage: (fl & 2u8) != 0u8,
+        components: (fl & 4u8) != 0u8,
+        mod_mode: (fl & 8u8) != 0u8,
+    })
+}
+
+/// Decoded connector item metadata (`xnet:cable_item_data` + `xnet:connector_data`).
+pub struct ConnectorItemMeta {
+    /// Saved `ConsumerId` (`0` when unset).
+    pub consumer_id: u32
+    /// Saved connector name.
+    pub name: str
+    /// Saved 6-bit direction enable mask.
+    pub enabled_mask: u8
+    /// Saved internal RF/FE buffer.
+    pub energy: i64
+}
+
+/// Decoded controller item metadata (`xnet:controller_data` + `marrow:energy`).
+pub struct ControllerItemMeta {
+    /// Stored RF/FE energy.
+    pub energy: i64
+    /// Combined 16-bit logic colors.
+    pub colors: u16
+    /// 4 saved filter module slots.
+    pub filter_slots: [ItemStack; 4]
+    /// 8 saved channels.
+    pub channels: Vec<ChannelInfo>
+}
+
+/// Interns a `xnet:facade` mimic `MCP1` patch (`xnet:mimic_data` + `marrow:mimic`).
+pub fn intern_facade_mimic(mut tbl: component.ComponentInternTable, state_name: str) -> u32 {
+    if state_name.is_empty() { return 0u32 }
+    let s: str = truncate_utf8(state_name, MAX_MIMIC_BYTES)
+    let bid: str = parse_block_state_id(s)
+    if bid.is_empty() || bid == "minecraft:air" || bid == "minecraft:cave_air" || bid == "minecraft:void_air" {
+        return 0u32
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let sb: [u8] = s
+    component.ComponentPatch.set_key(mut p, COMP_MIMIC_DATA, sb)
+    let bb: [u8] = bid
+    if bb.len() <= MAX_ID_BYTES {
+        component.ComponentPatch.set_key(mut p, COMP_MARROW_MIMIC, bb)
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Interns a `xnet:filter_module` `MCP1` patch.
+pub fn intern_filter_module(mut tbl: component.ComponentInternTable, d: FilterModuleData) -> u32 {
+    let raw: Vec<u8> = encode_filter_module(d)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_FILTER_MODULE, raw.view_of())
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Interns a dropped connector's `MCP1` patch (`consumer_id`, `name`, `enabled_mask`, `energy`).
+pub fn intern_connector_meta(mut tbl: component.ComponentInternTable, n: CableNode) -> u32 {
+    if n.consumer_id == 0u32 && n.name.is_empty() && n.enabled_mask == 0x3Fu8 && n.energy <= 0i64 {
+        return 0u32
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    if n.consumer_id != 0u32 {
+        let cb: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut cb, 0u64, n.consumer_id)
+        component.ComponentPatch.set_key(mut p, COMP_CABLE_ITEM_DATA, cb)
+    }
+    if !n.name.is_empty() || n.enabled_mask != 0x3Fu8 || n.energy > 0i64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        b.push_byte(1u8)
+        b.push_byte(n.enabled_mask & 0x3Fu8)
+        wr_i64(mut b, if n.energy > 0i64 { n.energy } else { 0i64 })
+        wr_str(mut b, n.name, MAX_NAME_BYTES)
+        let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+        component.ComponentPatch.set_key(mut p, COMP_CONNECTOR_DATA, raw.view_of())
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Returns `true` when `ctrl` has any non-default state worth saving onto its dropped item.
+pub fn controller_has_state(ctrl: ControllerNode) -> bool {
+    if ctrl.energy > 0i64 || ctrl.colors != 0u16 { return true }
+    for i in 0u64..CTRL_FILTER_SLOTS {
+        if !ItemStack.is_empty(ctrl.filter_slots[i]) { return true }
+    }
+    for i in 0u64..ctrl.channels.len() {
+        if ctrl.channels[i].ch_type != .None { return true }
+    }
+    false
+}
+
+/// Interns a dropped Controller's `MCP1` patch (returns `0` if empty or over `CMD_COMPONENT_INTERN_MAX_BYTES`).
+pub fn intern_controller_meta(mut tbl: component.ComponentInternTable, ctrl: ControllerNode) -> u32 {
+    if !controller_has_state(ctrl) { return 0u32 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(1u8)
+    b.push_u16_le(ctrl.colors)
+    for i in 0u64..CTRL_FILTER_SLOTS {
+        wr_item_stack(mut b, ctrl.filter_slots[i])
+    }
+    for i in 0u64..MAX_CHANNELS {
+        if i < ctrl.channels.len() {
+            wr_channel(mut b, ctrl.channels[i])
+        } else {
+            b.push_byte(0u8)
+        }
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    if raw.len() + 128u64 > marrow.CMD_COMPONENT_INTERN_MAX_BYTES { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_CONTROLLER_DATA, raw.view_of())
+    if ctrl.energy > 0i64 {
+        let eb: [u8; 8] = [0u8; 8]
+        wire.put_i64_le(mut eb, 0u64, ctrl.energy)
+        component.ComponentPatch.set_key(mut p, COMP_ENERGY, eb)
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Interns a dropped Router's `MCP1` patch (returns `0` when no mappings exist).
+pub fn intern_router_meta(mut tbl: component.ComponentInternTable, r: RouterNode) -> u32 {
+    if r.mappings.is_empty() { return 0u32 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(1u8)
+    let n: u64 = if r.mappings.len() > MAX_ROUTER_MAPPINGS { MAX_ROUTER_MAPPINGS } else { r.mappings.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        wr_pos3(mut b, r.mappings[i].controller_pos)
+        b.push_byte(r.mappings[i].channel)
+        wr_str(mut b, r.mappings[i].published_name, MAX_NAME_BYTES)
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    if raw.len() + 128u64 > marrow.CMD_COMPONENT_INTERN_MAX_BYTES { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, COMP_ROUTER_DATA, raw.view_of())
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Interns a dropped Wireless Router's `MCP1` patch (`public_access` + `marrow:energy`).
+pub fn intern_wireless_meta(mut tbl: component.ComponentInternTable, wr: WirelessRouterNode) -> u32 {
+    if !wr.public_access && wr.energy <= 0i64 { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    if wr.public_access {
+        let wb: [u8; 2] = [1u8, 1u8]
+        component.ComponentPatch.set_key(mut p, COMP_WIRELESS_DATA, wb)
+    }
+    if wr.energy > 0i64 {
+        let eb: [u8; 8] = [0u8; 8]
+        wire.put_i64_le(mut eb, 0u64, wr.energy)
+        component.ComponentPatch.set_key(mut p, COMP_ENERGY, eb)
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Reads an energy `i64` from an `MCP1` `marrow:energy` payload (supports 8-byte LE and 9-byte tagged).
+@budget(max_heap_allocs: 0)
+pub fn decode_energy_payload(raw: [u8]) -> i64 {
+    if raw.len() == 8u64 {
+        let v: i64 = wire.get_i64_le(raw, 0u64)
+        if v > 0i64 { v } else { 0i64 }
+    } else if raw.len() == 9u64 {
+        let v: i64 = wire.get_i64_le(raw, 1u64)
+        if v > 0i64 { v } else { 0i64 }
+    } else if raw.len() == 4u64 {
+        let v: i64 = wire.get_i32_le(raw, 0u64).to_i64()
+        if v > 0i64 { v } else { 0i64 }
+    } else {
+        0i64
+    }
+}
+
+/// Reads `xnet:mimic_data` from a decoded `ComponentPatch`.
+pub fn patch_mimic(p: component.ComponentPatch) -> str {
+    match component.ComponentPatch.get_payload(p, COMP_MIMIC_DATA) {
+        .Some(raw) => if raw.len() <= MAX_MIMIC_BYTES { std.text.from_utf8_slice(raw) ?? "" } else { "" },
+        .None => "",
+    }
+}
+
+/// Reads `ConnectorItemMeta` from a decoded `ComponentPatch`.
+pub fn patch_connector_meta(p: component.ComponentPatch) -> ConnectorItemMeta {
+    let cid: u32 = match component.ComponentPatch.get_payload(p, COMP_CABLE_ITEM_DATA) {
+        .Some(raw) => if raw.len() == 4u64 { wire.get_u32_le(raw, 0u64) } else { 0u32 },
+        .None => 0u32,
+    }
+    let name: str = ""
+    let mask: u8 = 0x3Fu8
+    let energy: i64 = 0i64
+    if component.ComponentPatch.get_payload(p, COMP_CONNECTOR_DATA) is .Some(raw) {
+        let c: BinCursor = BinCursor { pos: 0u64 }
+        if rd_u8(raw, mut c) is .Some(ver) {
+            if ver == 1u8 {
+                if rd_u8(raw, mut c) is .Some(m) {
+                    if rd_i64(raw, mut c) is .Some(e) {
+                        if rd_str(raw, mut c, MAX_NAME_BYTES) is .Some(nm) {
+                            if c.pos == raw.len() {
+                                mask = m & 0x3Fu8
+                                energy = if e > 0i64 { e } else { 0i64 }
+                                name = move nm
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ConnectorItemMeta { consumer_id: cid, name: move name, enabled_mask: mask, energy: energy }
+}
+
+/// Reads `ControllerItemMeta` from a decoded `ComponentPatch`.
+pub fn patch_controller_meta(p: component.ComponentPatch) -> Option<ControllerItemMeta> {
+    let energy: i64 = match component.ComponentPatch.get_payload(p, COMP_ENERGY) {
+        .Some(raw) => decode_energy_payload(raw),
+        .None => 0i64,
+    }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_CONTROLLER_DATA) else {
+        if energy > 0i64 {
+            let chs: Vec<ChannelInfo> = Vec.with_capacity<ChannelInfo>(MAX_CHANNELS)
+            for _i in 0u64..MAX_CHANNELS { chs.push(ChannelInfo.empty()) }
+            return .Some(ControllerItemMeta { energy: energy, colors: 0u16, filter_slots: [ItemStack.empty(); 4], channels: move chs })
+        }
+        return .None
+    }
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(ver) = rd_u8(raw, mut c) else { return .None }
+    if ver != 1u8 { return .None }
+    let .Some(cols) = rd_u16(raw, mut c) else { return .None }
+    let fslots: [ItemStack; 4] = [ItemStack.empty(); 4]
+    for i in 0u64..CTRL_FILTER_SLOTS {
+        let .Some(st) = rd_item_stack(raw, mut c) else { return .None }
+        fslots[i] = st
+    }
+    let chs: Vec<ChannelInfo> = Vec.with_capacity<ChannelInfo>(MAX_CHANNELS)
+    for _i in 0u64..MAX_CHANNELS {
+        let .Some(ch) = rd_channel(raw, mut c) else { return .None }
+        chs.push(move ch)
+    }
+    if c.pos != raw.len() { return .None }
+    .Some(ControllerItemMeta { energy: energy, colors: cols, filter_slots: fslots, channels: move chs })
+}
+
+/// Reads Router mappings from a decoded `ComponentPatch`.
+pub fn patch_router_mappings(p: component.ComponentPatch) -> Vec<RouterMapping> {
+    let out: Vec<RouterMapping> = Vec.new<RouterMapping>()
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_ROUTER_DATA) else { return out }
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(ver) = rd_u8(raw, mut c) else { return out }
+    if ver != 1u8 { return out }
+    let .Some(n_u) = rd_u16(raw, mut c) else { return out }
+    let n: u64 = n_u.to_u64()
+    if n > MAX_ROUTER_MAPPINGS { return out }
+    let tmp: Vec<RouterMapping> = Vec.with_capacity<RouterMapping>(n)
+    for _i in 0u64..n {
+        let .Some(cp) = rd_pos3(raw, mut c) else { return out }
+        let .Some(ch) = rd_u8(raw, mut c) else { return out }
+        if ch.to_u64() >= MAX_CHANNELS { return out }
+        let .Some(pn) = rd_str(raw, mut c, MAX_NAME_BYTES) else { return out }
+        if !pn.is_empty() {
+            tmp.push(RouterMapping { controller_pos: cp, channel: ch, published_name: move pn })
+        }
+    }
+    if c.pos != raw.len() { return out }
+    tmp
+}
+
+/// Reads `(public_access, energy)` for a Wireless Router from a decoded `ComponentPatch`.
+pub fn patch_wireless_meta(p: component.ComponentPatch) -> (bool, i64) {
+    let pub_acc: bool = match component.ComponentPatch.get_payload(p, COMP_WIRELESS_DATA) {
+        .Some(raw) => raw.len() == 2u64 && raw[0u64] == 1u8 && raw[1u64] == 1u8,
+        .None => false,
+    }
+    let energy: i64 = match component.ComponentPatch.get_payload(p, COMP_ENERGY) {
+        .Some(raw) => decode_energy_payload(raw),
+        .None => 0i64,
+    }
+    (pub_acc, energy)
+}
+
+/// Reads `FilterModuleData` from the local `ComponentInternTable` (no host call, for pure/tick paths).
+pub fn lookup_filter_module_local(tbl: component.ComponentInternTable, meta_id: u32) -> FilterModuleData {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return FilterModuleData.empty() }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else { return FilterModuleData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_FILTER_MODULE) else { return FilterModuleData.empty() }
+    decode_filter_module(raw) ?? FilterModuleData.empty()
+}
+
+/// Pushes a Blood-range `meta_id` to the host `ComponentInternBridge` as canonical unwrapped `MCP1`.
+pub fn push_meta_to_host(tbl: component.ComponentInternTable, meta_id: u32) -> bool needs { marrow.WorldWrite } {
+    if meta_id == 0u32 { return true }
+    if meta_id == META_ID_INVALID { return false }
+    if meta_id < component.BLOOD_META_ID_MIN { return true }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(tbl, meta_id) else { return true }
+    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES { return false }
+    if !component.is_valid_canonical_patch(raw) { return false }
+    marrow.WorldWrite.component_intern(meta_id, raw)
+}
+
+/// Reads a `ComponentPatch` from `tbl` first, falling back to `WorldRead.component_export` for JVM-range IDs.
+pub fn lookup_patch_live(tbl: component.ComponentInternTable, meta_id: u32) -> Option<component.ComponentPatch> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    if component.ComponentInternTable.lookup_patch(tbl, meta_id) is .Some(p) {
+        return .Some(move p)
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut probe[0u64..0u64])
+    if total <= 0i64 || total.to_u64() > 65535u64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total { return .None }
+    if component.unwrap_host_custom_data_mcp1(buf.view_of()) is .Some(unwrapped) {
+        return component.decode_patch(unwrapped.view_of())
+    }
+    component.decode_patch(buf.view_of())
+}
+
+/// Reads `FilterModuleData` via `lookup_patch_live`.
+pub fn lookup_filter_module_live(tbl: component.ComponentInternTable, meta_id: u32) -> FilterModuleData needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return FilterModuleData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_FILTER_MODULE) else { return FilterModuleData.empty() }
+    decode_filter_module(raw) ?? FilterModuleData.empty()
+}
+
+/// Reads `xnet:mimic_data` via `lookup_patch_live`.
+pub fn lookup_mimic_live(tbl: component.ComponentInternTable, meta_id: u32) -> str needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return "" }
+    patch_mimic(p)
+}
+
+/// Pins a JVM-range `meta_id` into `tbl` (Blood-range) so it survives save/reload and LRU eviction.
+pub fn pin_meta_into_table(mut tbl: component.ComponentInternTable, meta_id: u32) -> u32 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID || meta_id >= component.BLOOD_META_ID_MIN {
+        return meta_id
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut probe[0u64..0u64])
+    if total <= 0i64 || total.to_u64() > 65535u64 { return meta_id }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total { return meta_id }
+    if component.unwrap_host_custom_data_mcp1(buf.view_of()) is .Some(unwrapped) {
+        return component.ComponentInternTable.intern_canonical(mut tbl, unwrapped.view_of()) ?? meta_id
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, buf.view_of()) ?? meta_id
+}

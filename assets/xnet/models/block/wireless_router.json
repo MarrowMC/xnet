@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "down": "xnet:block/machine_bottom",
+    "up": "xnet:block/machine_top",
+    "north": "xnet:block/machine_wireless_router",
+    "south": "xnet:block/machine_side",
+    "east": "xnet:block/machine_side",
+    "west": "xnet:block/machine_side",
+    "particle": "xnet:block/machine_wireless_router"
+  }
+}

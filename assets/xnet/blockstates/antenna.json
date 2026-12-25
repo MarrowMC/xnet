@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "xnet:block/antenna"
+    },
+    "facing=east": {
+      "model": "xnet:block/antenna",
+      "y": 90
+    },
+    "facing=south": {
+      "model": "xnet:block/antenna",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "xnet:block/antenna",
+      "y": 270
+    }
+  }
+}

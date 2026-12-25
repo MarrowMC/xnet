@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "g": "#c:nuggets/gold",
+    "i": "#c:ingots/iron",
+    "l": "#c:dyes/blue"
+  },
+  "pattern": [
+    "ili",
+    "g g",
+    "ili"
+  ],
+  "result": {
+    "id": "xnet:machine_frame"
+  }
+}

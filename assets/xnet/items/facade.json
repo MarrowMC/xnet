@@ -1,0 +1,7 @@
+{
+  "model": {
+    "type": "marrow:retextured",
+    "model": "xnet:block/facade",
+    "allow_translucent": true
+  }
+}

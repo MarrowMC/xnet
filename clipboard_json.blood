@@ -1,0 +1,756 @@
+namespace xnet
+
+// Upstream-compatible JSON copy/paste for XNet connectors and whole channels,
+// including `calculate_matching_score`, `unsidedBlocks`, `advancedneeded`,
+// greedy best-match assignment, and a bounded fail-closed JSON parser (zero traps).
+
+priv const JSON_MAX_DEPTH: u32 = 16u32
+priv const JSON_MAX_ITEMS: u64 = 512u64
+
+priv fn json_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 0x20u8 { b.push_byte(' ') }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+}
+
+priv fn json_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn json_push_item(mut b: std.bytes.Bytes, cat: ItemCatalog, k: ItemKey) {
+    let id: str = ItemCatalog.id_of(cat, k.hash)
+    b.push_str("{\"id\":")
+    json_push_str(mut b, id)
+    b.push_str(",\"hash\":\"")
+    b.push_u64(k.hash)
+    b.push_str("\",\"count\":1")
+    if k.meta_id != 0u32 && k.meta_id != META_ID_INVALID {
+        b.push_str(",\"meta\":")
+        b.push_u64(k.meta_id.to_u64())
+    }
+    b.push_byte('}')
+}
+
+priv fn json_push_conn_settings(mut b: std.bytes.Bytes, cat: ItemCatalog, cfg: XNetConfig, e: ConnEntry, phys_side: u8) {
+    let adv_needed: bool = false
+    match e.kind {
+        .Item { s } => { if s.speed == 1u8 || (s.speed & 1u8) != 0u8 { adv_needed = true } },
+        .Fluid { s } => {
+            if s.speed == 1u8 || (s.speed & 1u8) != 0u8 { adv_needed = true }
+            if s.rate != OPT_NONE_I32 && s.rate.to_i64() > cfg.max_fluid_rate_normal { adv_needed = true }
+        },
+        .Energy { s } => {
+            if s.rate != OPT_NONE_I32 && s.rate.to_i64() > cfg.max_rf_rate_normal { adv_needed = true }
+        },
+        .Logic { s } => {
+            if s.output.filter != .Direct || s.output.impulse { adv_needed = true }
+        },
+    }
+    b.push_str("{\"rsmode\":")
+    json_push_str(mut b, RsMode.json_name(e.base.rs_mode))
+    for i in 0u64..4u64 {
+        b.push_str(",\"color")
+        b.push_u64(i)
+        b.push_str("\":")
+        json_push_str(mut b, logic_color_name(e.base.colors[i]))
+    }
+    b.push_str(",\"side\":")
+    json_push_str(mut b, face_name_upper(phys_side))
+    if e.base.facing_override < 6u8 {
+        b.push_str(",\"facingoverride\":")
+        json_push_str(mut b, face_name_upper(e.base.facing_override))
+    }
+    b.push_str(",\"advancedneeded\":")
+    json_push_bool(mut b, adv_needed)
+
+    match e.kind {
+        .Item { s } => {
+            b.push_str(",\"itemMode\":")
+            json_push_str(mut b, InsExtMode.json_name(s.mode))
+            b.push_str(",\"extractMode\":")
+            json_push_str(mut b, ExtractMode.json_name(s.extract_mode))
+            b.push_str(",\"stackMode\":")
+            json_push_str(mut b, StackMode.json_name(s.stack_mode))
+            b.push_str(",\"tagsMode\":")
+            json_push_bool(mut b, s.tags_mode)
+            b.push_str(",\"metaMode\":")
+            json_push_bool(mut b, s.meta_mode)
+            b.push_str(",\"nbtMode\":")
+            json_push_bool(mut b, s.nbt_mode)
+            b.push_str(",\"blacklist\":")
+            json_push_bool(mut b, s.blacklist)
+            b.push_str(",\"priority\":")
+            b.push_i64(s.priority.to_i64())
+            if s.extract_amount != OPT_NONE_I32 {
+                b.push_str(",\"extractAmount\":")
+            b.push_i64(s.extract_amount.to_i64())
+            }
+            if s.count != OPT_NONE_I32 {
+                b.push_str(",\"count\":")
+            b.push_i64(s.count.to_i64())
+            }
+            b.push_str(",\"speed\":")
+            b.push_u64(s.speed.to_u64())
+            b.push_str(",\"filterindex\":")
+            b.push_i64(s.filter_index.to_i64())
+            for i in 0u64..ITEM_FILTER_SIZE {
+                if ItemKey.is_valid(s.filters[i]) {
+                    b.push_str(",\"flt")
+            b.push_u64(i)
+            b.push_str("\":")
+                    json_push_item(mut b, cat, s.filters[i])
+                }
+            }
+        },
+        .Fluid { s } => {
+            b.push_str(",\"fluidMode\":")
+            json_push_str(mut b, InsExtMode.json_name(s.mode))
+            b.push_str(",\"priority\":")
+            b.push_i64(s.priority.to_i64())
+            if s.rate != OPT_NONE_I32 { b.push_str(",\"rate\":")
+            b.push_i64(s.rate.to_i64()) }
+            if s.minmax != OPT_NONE_I32 { b.push_str(",\"minmax\":")
+            b.push_i64(s.minmax.to_i64()) }
+            b.push_str(",\"speed\":")
+            b.push_u64(s.speed.to_u64())
+            if ItemKey.is_valid(s.filter) {
+                b.push_str(",\"flt\":")
+                json_push_item(mut b, cat, s.filter)
+            }
+        },
+        .Energy { s } => {
+            b.push_str(",\"energymode\":")
+            json_push_str(mut b, InsExtMode.json_name(s.mode))
+            b.push_str(",\"priority\":")
+            b.push_i64(s.priority.to_i64())
+            if s.rate != OPT_NONE_I32 { b.push_str(",\"rate\":")
+            b.push_i64(s.rate.to_i64()) }
+            if s.minmax != OPT_NONE_I32 { b.push_str(",\"minmax\":")
+            b.push_i64(s.minmax.to_i64()) }
+        },
+        .Logic { s } => {
+            b.push_str(",\"logicMode\":")
+            json_push_str(mut b, LogicMode.json_name(s.mode))
+            b.push_str(",\"sensors\":[")
+            for i in 0u64..LOGIC_SENSORS {
+                if i > 0u64 { b.push_byte(',') }
+                let sn: RsSensor = s.sensors[i]
+                b.push_str("{\"sensorMode\":")
+            json_push_str(mut b, SensorMode.json_name(sn.mode))
+                b.push_str(",\"outputcolor\":")
+            json_push_str(mut b, logic_color_name(sn.output_color))
+                b.push_str(",\"operator\":")
+            json_push_str(mut b, Operator.json_name(sn.op))
+                b.push_str(",\"amount\":")
+            b.push_i64(sn.amount.to_i64())
+                if ItemKey.is_valid(sn.filter) {
+                    b.push_str(",\"filter\":")
+                    json_push_item(mut b, cat, sn.filter)
+                }
+                b.push_byte('}')
+            }
+            b.push_str("],\"output\":{\"RSFilter\":")
+            json_push_str(mut b, LogicFilter.json_name(s.output.filter))
+            b.push_str(",\"RSChannel1\":")
+            json_push_str(mut b, logic_color_name(s.output.in1))
+            b.push_str(",\"RSChannel2\":")
+            json_push_str(mut b, logic_color_name(s.output.in2))
+            b.push_str(",\"RSCountingHolder\":")
+            b.push_i64(s.output.counting_holder.to_i64())
+            b.push_str(",\"RSTicksHolder\":")
+            b.push_i64(s.output.ticks_holder.to_i64())
+            b.push_str(",\"rsout\":")
+            b.push_u64(s.output.redstone_out.to_u64())
+            b.push_str(",\"impulse\":")
+            json_push_bool(mut b, s.output.impulse)
+            b.push_str(",\"impulseDuration\":")
+            b.push_i64(s.output.impulse_duration.to_i64())
+            b.push_byte('}')
+        },
+    }
+    b.push_byte('}')
+}
+
+/// Serializes a single connector endpoint on `(ci, ch)` to upstream-compatible JSON.
+pub fn encode_connector_json(w: XNetWorld, ci: u64, ch: u64, sp: SidedPos) -> Option<str> {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return .None }
+    let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+    if ct == .None { return .None }
+    let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+    let .Some(ki_u) = w.cable_by_pos.lookup(cpos) else { return .None }
+    let ki: u64 = ki_u.to_u64()
+    let cid: u32 = w.cables[ki].consumer_id
+    let cside: u8 = face_opposite(sp.side)
+    let .Some(ei) = ChannelInfo.find_conn(w.controllers[ci].channels[ch], cid, cside) else { return .None }
+    let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+    let adv: bool = w.cables[ki].kind == .AdvancedConnector
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"type\":")
+    json_push_str(mut b, ChannelType.id(ct))
+    b.push_str(",\"cn\":")
+    json_push_conn_settings(mut b, w.catalog, w.config, e, sp.side)
+    b.push_str(",\"ad\":")
+    json_push_bool(mut b, adv)
+    b.push_byte('}')
+    match try { b.to_str()? } {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// Serializes a whole channel `(ci, ch)` and all its connected endpoints to upstream-compatible JSON.
+pub fn encode_channel_json(w: XNetWorld, ci: u64, ch: u64) -> Option<str> needs { XnRead } {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return .None }
+    let ct: ChannelType = w.controllers[ci].channels[ch].ch_type
+    if ct == .None { return .None }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"type\":")
+    json_push_str(mut b, ChannelType.id(ct))
+    b.push_str(",\"n\":")
+    json_push_str(mut b, w.controllers[ci].channels[ch].name)
+    b.push_str(",\"channel\":{")
+    if ct == .Item || ct == .Fluid {
+        b.push_str("\"mode\":")
+        json_push_str(mut b, ChannelMode.json_name(w.controllers[ci].channels[ch].mode))
+    }
+    b.push_str("},\"cns\":[")
+    let blocks: Vec<ConnectedBlockView> = collect_connected_blocks(w, ci)
+    let first: bool = true
+    for i in 0u64..blocks.len() {
+        let cid: u32 = blocks[i].consumer_id
+        let cside: u8 = blocks[i].conn_side
+        let .Some(ei) = ChannelInfo.find_conn(w.controllers[ci].channels[ch], cid, cside) else { continue }
+        let e: ConnEntry = w.controllers[ci].channels[ch].connectors[ei]
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str("{\"cn\":")
+        json_push_conn_settings(mut b, w.catalog, w.config, e, blocks[i].sided_pos.side)
+        b.push_str(",\"n\":")
+        json_push_str(mut b, blocks[i].conn_name)
+        b.push_str(",\"ad\":")
+        json_push_bool(mut b, blocks[i].advanced)
+        if !blocks[i].block_id.is_empty() && blocks[i].block_id != "minecraft:air" {
+            b.push_str(",\"b\":")
+            json_push_str(mut b, blocks[i].block_id)
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    match try { b.to_str()? } {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal bounded fail-closed JSON value scanner (byte-span based, zero traps)
+// ---------------------------------------------------------------------------
+
+priv fn j_skip_ws(src: [u8], pos: u64) -> u64 {
+    let p: u64 = pos
+    while p < src.len() {
+        let c: u8 = src[p]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p += 1u64 } else { break }
+    }
+    p
+}
+
+priv fn j_parse_str(src: [u8], pos: u64) -> Option<(str, u64)> {
+    let p: u64 = j_skip_ws(src, pos)
+    if p >= src.len() || src[p] != '"' { return .None }
+    p += 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < src.len() {
+        let c: u8 = src[p]
+        if c == '"' {
+            let s: str = out.to_str() ?? ""
+            return .Some((move s, p + 1u64))
+        }
+        if c == '\\' {
+            p += 1u64
+            if p >= src.len() { return .None }
+            let e: u8 = src[p]
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'n' { out.push_byte('\n') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'u' {
+                if p + 4u64 >= src.len() { return .None }
+                p += 4u64
+                out.push_byte('?')
+            } else {
+                return .None
+            }
+            p += 1u64
+        } else {
+            out.push_byte(c)
+            p += 1u64
+        }
+        if out.len() > MAX_PASTE_JSON_BYTES { return .None }
+    }
+    .None
+}
+
+priv fn j_skip_val(src: [u8], pos: u64, depth: u32) -> Option<u64> {
+    if depth > JSON_MAX_DEPTH { return .None }
+    let p: u64 = j_skip_ws(src, pos)
+    if p >= src.len() { return .None }
+    let c: u8 = src[p]
+    if c == '"' {
+        let .Some((_s, np)) = j_parse_str(src, p) else { return .None }
+        return .Some(np)
+    }
+    if c == '{' {
+        p = j_skip_ws(src, p + 1u64)
+        if p < src.len() && src[p] == '}' { return .Some(p + 1u64) }
+        let cnt: u64 = 0u64
+        while p < src.len() {
+            cnt += 1u64
+            if cnt > JSON_MAX_ITEMS { return .None }
+            let .Some((_k, p1)) = j_parse_str(src, p) else { return .None }
+            let p2: u64 = j_skip_ws(src, p1)
+            if p2 >= src.len() || src[p2] != ':' { return .None }
+            let .Some(p3) = j_skip_val(src, p2 + 1u64, depth + 1u32) else { return .None }
+            let p4: u64 = j_skip_ws(src, p3)
+            if p4 >= src.len() { return .None }
+            if src[p4] == '}' { return .Some(p4 + 1u64) }
+            if src[p4] != ',' { return .None }
+            p = j_skip_ws(src, p4 + 1u64)
+        }
+        return .None
+    }
+    if c == '[' {
+        p = j_skip_ws(src, p + 1u64)
+        if p < src.len() && src[p] == ']' { return .Some(p + 1u64) }
+        let cnt: u64 = 0u64
+        while p < src.len() {
+            cnt += 1u64
+            if cnt > JSON_MAX_ITEMS { return .None }
+            let .Some(p1) = j_skip_val(src, p, depth + 1u32) else { return .None }
+            let p2: u64 = j_skip_ws(src, p1)
+            if p2 >= src.len() { return .None }
+            if src[p2] == ']' { return .Some(p2 + 1u64) }
+            if src[p2] != ',' { return .None }
+            p = j_skip_ws(src, p2 + 1u64)
+        }
+        return .None
+    }
+    // Primitive: true, false, null, or number.
+    let start: u64 = p
+    while p < src.len() {
+        let ch: u8 = src[p]
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { break }
+        p += 1u64
+    }
+    if p == start { return .None }
+    .Some(p)
+}
+
+/// Finds the `(start, end)` byte span of field `key` inside a JSON object span `src[lo..hi]`.
+priv fn j_field(src: [u8], lo: u64, hi: u64, key: str) -> Option<(u64, u64)> {
+    let sub: [u8] = src[lo..hi]
+    let p: u64 = j_skip_ws(sub, 0u64)
+    if p >= sub.len() || sub[p] != '{' { return .None }
+    p = j_skip_ws(sub, p + 1u64)
+    if p < sub.len() && sub[p] == '}' { return .None }
+    let cnt: u64 = 0u64
+    while p < sub.len() {
+        cnt += 1u64
+        if cnt > JSON_MAX_ITEMS { return .None }
+        let .Some((k, p1)) = j_parse_str(sub, p) else { return .None }
+        let p2: u64 = j_skip_ws(sub, p1)
+        if p2 >= sub.len() || sub[p2] != ':' { return .None }
+        let vs: u64 = j_skip_ws(sub, p2 + 1u64)
+        let .Some(ve) = j_skip_val(sub, vs, 1u32) else { return .None }
+        if k == key { return .Some((lo + vs, lo + ve)) }
+        let p4: u64 = j_skip_ws(sub, ve)
+        if p4 >= sub.len() { return .None }
+        if sub[p4] == '}' { return .None }
+        if sub[p4] != ',' { return .None }
+        p = j_skip_ws(sub, p4 + 1u64)
+    }
+    .None
+}
+
+priv fn j_array_elems(src: [u8], lo: u64, hi: u64) -> Option<Vec<(u64, u64)>> {
+    let sub: [u8] = src[lo..hi]
+    let p: u64 = j_skip_ws(sub, 0u64)
+    if p >= sub.len() || sub[p] != '[' { return .None }
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    p = j_skip_ws(sub, p + 1u64)
+    if p < sub.len() && sub[p] == ']' { return .Some(move out) }
+    while p < sub.len() {
+        if out.len() >= JSON_MAX_ITEMS { return .None }
+        let vs: u64 = j_skip_ws(sub, p)
+        let .Some(ve) = j_skip_val(sub, vs, 1u32) else { return .None }
+        out.push((lo + vs, lo + ve))
+        let p2: u64 = j_skip_ws(sub, ve)
+        if p2 >= sub.len() { return .None }
+        if sub[p2] == ']' { return .Some(move out) }
+        if sub[p2] != ',' { return .None }
+        p = j_skip_ws(sub, p2 + 1u64)
+    }
+    .None
+}
+
+priv fn j_get_str(src: [u8], lo: u64, hi: u64, key: str) -> Option<str> {
+    let .Some((a, b)) = j_field(src, lo, hi, key) else { return .None }
+    let .Some((s, _)) = j_parse_str(src[a..b], 0u64) else { return .None }
+    .Some(move s)
+}
+
+priv fn j_get_bool(src: [u8], lo: u64, hi: u64, key: str, def_v: bool) -> bool {
+    let .Some((a, b)) = j_field(src, lo, hi, key) else { return def_v }
+    let t: str = (std.text.from_utf8_slice(src[a..b]) ?? "").trim()
+    if t == "true" { true } else if t == "false" { false } else { def_v }
+}
+
+priv fn j_get_i32(src: [u8], lo: u64, hi: u64, key: str) -> Option<i32> {
+    let .Some((a, b)) = j_field(src, lo, hi, key) else { return .None }
+    let t: str = (std.text.from_utf8_slice(src[a..b]) ?? "").trim()
+    let .Some(v) = parse_i64_strict(t) else { return .None }
+    .Some(clamp_i64(v, -1_000_000_000i64, 1_000_000_000i64).to_i32())
+}
+
+priv fn j_get_item(src: [u8], lo: u64, hi: u64, key: str) -> ItemKey {
+    let .Some((a, b)) = j_field(src, lo, hi, key) else { return ItemKey.empty() }
+    let h: u64 = 0u64
+    if j_get_str(src, a, b, "id") is .Some(id) {
+        if !id.is_empty() { h = prim.id_hash_full(id) }
+    }
+    if h == 0u64 {
+        if j_get_str(src, a, b, "hash") is .Some(hs) {
+            h = std.num.parse_u64(hs) ?? 0u64
+        }
+    }
+    if h == 0u64 { return ItemKey.empty() }
+    let meta: u32 = 0u32
+    if j_field(src, a, b, "meta") is .Some((ma, mb)) {
+        let ms: str = (std.text.from_utf8_slice(src[ma..mb]) ?? "").trim()
+        let mv: u64 = std.num.parse_u64(ms) ?? 0u64
+        if mv < META_ID_INVALID.to_u64() { meta = mv.to_u32() }
+    }
+    ItemKey { hash: h, meta_id: meta }
+}
+
+priv fn parse_ins_ext(s: str) -> InsExtMode {
+    if ascii_upper(s) == "EXT" { .Ext } else { .Ins }
+}
+
+priv fn parse_conn_settings_json(src: [u8], lo: u64, hi: u64, ct: ChannelType, cid: u32, cside: u8) -> Option<ConnEntry> {
+    let .Some(e0) = ConnEntry.new_for(ct, cid, cside) else { return .None }
+    let e: ConnEntry = e0
+    if j_get_str(src, lo, hi, "rsmode") is .Some(rs) {
+        let u: str = ascii_upper(rs)
+        e.base.rs_mode = if u == "OFF" { .Off } else if u == "ON" { .On } else if u == "PULSE" { .Pulse } else { .Ignored }
+    }
+    for i in 0u64..4u64 {
+        if j_get_str(src, lo, hi, "color${i}") is .Some(cs) {
+            e.base.colors[i] = logic_color_from_name(cs)
+        }
+    }
+    if j_get_str(src, lo, hi, "facingoverride") is .Some(fs) {
+        e.base.facing_override = face_from_name(fs) ?? FACE_NONE
+    }
+    match ct {
+        .Item => {
+            let s: ItemConnSettings = ItemConnSettings.defaults()
+            if j_get_str(src, lo, hi, "itemMode") is .Some(v) { s.mode = parse_ins_ext(v) }
+            if j_get_str(src, lo, hi, "extractMode") is .Some(v) {
+                let u: str = ascii_upper(v)
+                s.extract_mode = if u == "RND" { .Rnd } else if u == "ORDER" { .Order } else { .First }
+            }
+            if j_get_str(src, lo, hi, "stackMode") is .Some(v) {
+                let u: str = ascii_upper(v)
+                s.stack_mode = if u == "STACK" { .Stack } else if u == "COUNT" { .Count } else { .Single }
+            }
+            s.tags_mode = j_get_bool(src, lo, hi, "tagsMode", false)
+            s.meta_mode = j_get_bool(src, lo, hi, "metaMode", false)
+            s.nbt_mode = j_get_bool(src, lo, hi, "nbtMode", false)
+            s.blacklist = j_get_bool(src, lo, hi, "blacklist", false)
+            s.priority = j_get_i32(src, lo, hi, "priority") ?? 0i32
+            s.extract_amount = j_get_i32(src, lo, hi, "extractAmount") ?? OPT_NONE_I32
+            s.count = j_get_i32(src, lo, hi, "count") ?? OPT_NONE_I32
+            let sp: i32 = j_get_i32(src, lo, hi, "speed") ?? 2i32
+            s.speed = clamp_i32(if sp <= 0i32 { 2i32 } else { sp }, 1i32, 40i32).to_u8()
+            let fi: i32 = j_get_i32(src, lo, hi, "filterindex") ?? -1i32
+            s.filter_index = if fi >= 1i32 && fi <= 4i32 { fi.to_i8() } else { -1i8 }
+            for i in 0u64..ITEM_FILTER_SIZE {
+                s.filters[i] = j_get_item(src, lo, hi, "flt${i}")
+            }
+            e.kind = .Item { s: s }
+        },
+        .Fluid => {
+            let s: FluidConnSettings = FluidConnSettings.defaults()
+            if j_get_str(src, lo, hi, "fluidMode") is .Some(v) { s.mode = parse_ins_ext(v) }
+            s.priority = j_get_i32(src, lo, hi, "priority") ?? 0i32
+            s.rate = j_get_i32(src, lo, hi, "rate") ?? OPT_NONE_I32
+            s.minmax = j_get_i32(src, lo, hi, "minmax") ?? OPT_NONE_I32
+            let sp: i32 = j_get_i32(src, lo, hi, "speed") ?? 2i32
+            s.speed = clamp_i32(if sp <= 0i32 { 2i32 } else { sp }, 1i32, 40i32).to_u8()
+            s.filter = j_get_item(src, lo, hi, "flt")
+            e.kind = .Fluid { s: s }
+        },
+        .Energy => {
+            let s: EnergyConnSettings = EnergyConnSettings.defaults()
+            if j_get_str(src, lo, hi, "energymode") is .Some(v) { s.mode = parse_ins_ext(v) }
+            s.priority = j_get_i32(src, lo, hi, "priority") ?? 0i32
+            s.rate = j_get_i32(src, lo, hi, "rate") ?? OPT_NONE_I32
+            s.minmax = j_get_i32(src, lo, hi, "minmax") ?? OPT_NONE_I32
+            e.kind = .Energy { s: s }
+        },
+        .Logic => {
+            let s: LogicConnSettings = LogicConnSettings.defaults()
+            if j_get_str(src, lo, hi, "logicMode") is .Some(v) {
+                s.mode = if ascii_upper(v) == "OUTPUT" { .Output } else { .Sensor }
+            }
+            if j_field(src, lo, hi, "sensors") is .Some((sa, sb)) {
+                if j_array_elems(src, sa, sb) is .Some(elems) {
+                    let lim: u64 = if elems.len() < LOGIC_SENSORS { elems.len() } else { LOGIC_SENSORS }
+                    for i in 0u64..lim {
+                        let (ea, eb) = elems[i]
+                        let sn: RsSensor = RsSensor.defaults()
+                        if j_get_str(src, ea, eb, "sensorMode") is .Some(v) {
+                            let u: str = ascii_upper(v)
+                            sn.mode = if u == "ITEM" { .Item } else if u == "FLUID" { .Fluid }
+                                else if u == "ENERGY" { .Energy } else if u == "RS" { .Rs } else { .Off }
+                        }
+                        if j_get_str(src, ea, eb, "operator") is .Some(v) {
+                            let u: str = ascii_upper(v)
+                            sn.op = if u == "NOTEQUAL" { .NotEqual } else if u == "LESS" { .Less }
+                                else if u == "GREATER" { .Greater } else if u == "LESSOREQUAL" { .LessOrEqual }
+                                else if u == "GREATOROREQUAL" || u == "GREATEROREQUAL" { .GreaterOrEqual }
+                                else { .Equal }
+                        }
+                        if j_get_str(src, ea, eb, "outputcolor") is .Some(v) { sn.output_color = logic_color_from_name(v) }
+                        sn.amount = j_get_i32(src, ea, eb, "amount") ?? 0i32
+                        sn.filter = j_get_item(src, ea, eb, "filter")
+                        s.sensors[i] = sn
+                    }
+                }
+            }
+            if j_field(src, lo, hi, "output") is .Some((oa, ob)) {
+                let o: RsOutput = RsOutput.defaults()
+                if j_get_str(src, oa, ob, "RSFilter") is .Some(v) {
+                    let u: str = ascii_upper(v)
+                    for k in 0u8..12u8 {
+                        if LogicFilter.from_u8(k) is .Some(lf) {
+                            if LogicFilter.json_name(lf) == u { o.filter = lf
+                                break }
+                        }
+                    }
+                }
+                if j_get_str(src, oa, ob, "RSChannel1") is .Some(v) { o.in1 = logic_color_from_name(v) }
+                if j_get_str(src, oa, ob, "RSChannel2") is .Some(v) { o.in2 = logic_color_from_name(v) }
+                o.counting_holder = j_get_i32(src, oa, ob, "RSCountingHolder") ?? 0i32
+                o.ticks_holder = clamp_i32(j_get_i32(src, oa, ob, "RSTicksHolder") ?? 5i32, 5i32, 1_000_000_000i32)
+                o.redstone_out = clamp_i32(j_get_i32(src, oa, ob, "rsout") ?? 0i32, 0i32, 15i32).to_u8()
+                o.impulse = j_get_bool(src, oa, ob, "impulse", false)
+                o.impulse_duration = clamp_i32(j_get_i32(src, oa, ob, "impulseDuration") ?? 1i32, 1i32, 9999i32)
+                s.output = o
+            }
+            e.kind = .Logic { s: s }
+        },
+        .None => { return .None },
+    }
+    .Some(e)
+}
+
+/// Upserts a `ConnEntry` into `w.controllers[ci].channels[ch]`.
+pub fn upsert_channel_conn(mut w: XNetWorld, ci: u64, ch: u64, e: ConnEntry) -> bool {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return false }
+    if ChannelInfo.find_conn(w.controllers[ci].channels[ch], e.consumer_id, e.side) is .Some(ei) {
+        w.controllers[ci].channels[ch].connectors[ei] = e
+        true
+    } else if w.controllers[ci].channels[ch].connectors.len() < MAX_CONNS_PER_CHANNEL {
+        w.controllers[ci].channels[ch].connectors.push(e)
+        true
+    } else {
+        false
+    }
+}
+
+/// Pastes connector JSON onto `(ci, ch, sp)`. Returns `""` on success or a user-facing error message.
+pub fn paste_connector_json(mut w: XNetWorld, ci: u64, ch: u64, sp: SidedPos, json: str) -> str {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return "Invalid channel!" }
+    let src: [u8] = json
+    if src.len() == 0u64 || src.len() > MAX_PASTE_JSON_BYTES { return "Error pasting clipboard data!" }
+    let .Some(end_p) = j_skip_val(src, 0u64, 0u32) else { return "Error pasting clipboard data!" }
+    if j_skip_ws(src, end_p) != src.len() { return "Error pasting clipboard data!" }
+    let .Some(type_s) = j_get_str(src, 0u64, src.len(), "type") else { return "Invalid connector json!" }
+    let .Some((ca, cb)) = j_field(src, 0u64, src.len(), "cn") else { return "Invalid connector json!" }
+    let .Some(ct) = ChannelType.from_id(type_s) else { return "Unsupported channel type: ${type_s}!" }
+    if ct == .None || ct != w.controllers[ci].channels[ch].ch_type { return "Wrong channel type!" }
+
+    let cpos: Pos3 = Pos3.step(sp.pos, sp.side)
+    let .Some(ki_u) = w.cable_by_pos.lookup(cpos) else { return "Connector not found!" }
+    let ki: u64 = ki_u.to_u64()
+    if !CableKind.is_connector(w.cables[ki].kind) || w.cables[ki].blob_id != w.controllers[ci].blob_id {
+        return "Connector not on this network!"
+    }
+    let info_adv: bool = w.cables[ki].kind == .AdvancedConnector
+    let src_adv: bool = j_get_bool(src, 0u64, src.len(), "ad", false)
+    let adv_needed: bool = j_get_bool(src, ca, cb, "advancedneeded", false)
+    let .Some(side_s) = j_get_str(src, ca, cb, "side") else { return "Invalid connector json!" }
+    let .Some(src_side) = face_from_name(side_s) else { return "Invalid connector json!" }
+    let fov: u8 = match j_get_str(src, ca, cb, "facingoverride") {
+        .Some(fs) => face_from_name(fs) ?? src_side,
+        .None => src_side,
+    }
+    if (src_adv || adv_needed) && !info_adv && (adv_needed || fov != sp.side) {
+        return "Advanced connector is needed!"
+    }
+    let cid: u32 = w.cables[ki].consumer_id
+    let cside: u8 = face_opposite(sp.side)
+    let .Some(e0) = parse_conn_settings_json(src, ca, cb, ct, cid, cside) else {
+        return "Error pasting clipboard data!"
+    }
+    let e: ConnEntry = e0
+    ConnEntry.sanitize(mut e, info_adv, w.config)
+    if !upsert_channel_conn(mut w, ci, ch, e) { return "Too many connectors on channel!" }
+    w.dirty = true
+    w.rev += 1u64
+    ""
+}
+
+priv fn channel_supports_block(w: XNetWorld, ct: ChannelType, pos: Pos3, face: u8) -> bool needs { XnRead } {
+    match ct {
+        .Item => any_has_item_handler(w, pos, face),
+        .Fluid => XnRead.has_fluid_handler(pos, face),
+        .Energy => {
+            let (p, _s, _c, _e, _i, _r) = any_energy_info(w, pos, face)
+            p
+        },
+        .Logic => true,
+        .None => false,
+    }
+}
+
+/// Computes upstream `TileEntityController.calculateMatchingScore` for whole-channel paste.
+pub fn calculate_matching_score(
+    w: XNetWorld,
+    ct: ChannelType,
+    info: ConnectedBlockView,
+    name: str,
+    block_id: str,
+    side: u8,
+    facing_override: u8,
+    advanced: bool,
+    advanced_needed: bool,
+) -> i32 needs { XnRead } {
+    let score: i32 = 0i32
+    if !name.is_empty() && name == info.conn_name { score += 100i32 }
+    let facing: u8 = info.sided_pos.side
+    let src_side: u8 = if facing_override < 6u8 { facing_override } else { side }
+    let dst_side: u8 = if info.advanced && facing_override < 6u8 { facing_override } else { facing }
+    if !channel_supports_block(w, ct, info.sided_pos.pos, dst_side) { score -= 1000i32 }
+    if !XNetConfig.is_unsided(w.config, info.block_id) && src_side != dst_side { score -= 1000i32 }
+    if advanced {
+        if info.advanced { score += 50i32 }
+        else if advanced_needed { score -= 1000i32 }
+        else { score -= 40i32 }
+    } else if info.advanced {
+        score -= 1i32
+    }
+    if !block_id.is_empty() && info.block_id == block_id { score += 200i32 }
+    if facing == side { score += 2i32 }
+    score
+}
+
+/// Pastes whole-channel JSON into `(ci, ch)` (sets `enabled = false` matching upstream).
+/// Returns `""` on full success, `"Not everything could be pasted!"` on partial match, or an error string.
+pub fn paste_channel_json(mut w: XNetWorld, ci: u64, ch: u64, json: str) -> str needs { XnRead } {
+    if ci >= w.controllers.len() || ch >= MAX_CHANNELS { return "Invalid channel!" }
+    let src: [u8] = json
+    if src.len() == 0u64 || src.len() > MAX_PASTE_JSON_BYTES { return "Error pasting clipboard data!" }
+    let .Some(end_p) = j_skip_val(src, 0u64, 0u32) else { return "Error pasting clipboard data!" }
+    if j_skip_ws(src, end_p) != src.len() { return "Error pasting clipboard data!" }
+    let .Some(type_s) = j_get_str(src, 0u64, src.len(), "type") else { return "Invalid channel json!" }
+    let .Some(ch_name) = j_get_str(src, 0u64, src.len(), "n") else { return "Invalid channel json!" }
+    let .Some((cha, chb)) = j_field(src, 0u64, src.len(), "channel") else { return "Invalid channel json!" }
+    let .Some((cnsa, cnsb)) = j_field(src, 0u64, src.len(), "cns") else { return "Invalid channel json!" }
+    let .Some(ct) = ChannelType.from_id(type_s) else { return "Unsupported channel type: ${type_s}!" }
+    if ct == .None { return "Invalid channel json!" }
+    let .Some(elems) = j_array_elems(src, cnsa, cnsb) else { return "Invalid channel json!" }
+
+    let chan: ChannelInfo = ChannelInfo.new_of(ct)
+    chan.name = truncate_utf8(ch_name, MAX_NAME_BYTES)
+    chan.enabled = false
+    if ct == .Item || ct == .Fluid {
+        if j_get_str(src, cha, chb, "mode") is .Some(ms) {
+            chan.mode = if ascii_upper(ms) == "ROUNDROBIN" { .RoundRobin } else { .Priority }
+        }
+    }
+    w.controllers[ci].channels[ch] = move chan
+
+    let blocks: Vec<ConnectedBlockView> = collect_connected_blocks(w, ci)
+    let used_block: Vec<bool> = Vec.filled<bool>(blocks.len(), false)
+    let used_elem: Vec<bool> = Vec.filled<bool>(elems.len(), false)
+    let not_enough: bool = false
+
+    // Greedy best-score matching (identical to upstream `pasteChannel` loop).
+    let remaining: u64 = elems.len()
+    while remaining > 0u64 {
+        let best_score: i32 = -50i32
+        let best_ei: u64 = elems.len()
+        let best_bi: u64 = blocks.len()
+        for ei in 0u64..elems.len() {
+            if used_elem[ei] { continue }
+            let (ea, eb) = elems[ei]
+            let .Some((ca, cb)) = j_field(src, ea, eb, "cn") else { used_elem[ei] = true
+                not_enough = true
+                continue }
+            let nm: str = j_get_str(src, ea, eb, "n") ?? ""
+            let adv: bool = j_get_bool(src, ea, eb, "ad", false)
+            let bid: str = j_get_str(src, ea, eb, "b") ?? ""
+            let side: u8 = match j_get_str(src, ca, cb, "side") { .Some(s) => face_from_name(s) ?? FACE_NORTH, .None => FACE_NORTH }
+            let fov: u8 = match j_get_str(src, ca, cb, "facingoverride") { .Some(s) => face_from_name(s) ?? FACE_NONE, .None => FACE_NONE }
+            let adv_need: bool = j_get_bool(src, ca, cb, "advancedneeded", false)
+            for bi in 0u64..blocks.len() {
+                if used_block[bi] { continue }
+                let sc: i32 = calculate_matching_score(w, ct, blocks[bi], nm, bid, side, fov, adv, adv_need)
+                if sc > best_score {
+                    best_score = sc
+                    best_ei = ei
+                    best_bi = bi
+                }
+            }
+        }
+        if best_ei >= elems.len() || best_bi >= blocks.len() {
+            not_enough = true
+            break
+        }
+        used_elem[best_ei] = true
+        used_block[best_bi] = true
+        remaining -= 1u64
+        let (ea, eb) = elems[best_ei]
+        if j_field(src, ea, eb, "cn") is .Some((ca, cb)) {
+            let cid: u32 = blocks[best_bi].consumer_id
+            let cside: u8 = blocks[best_bi].conn_side
+            let info_adv: bool = blocks[best_bi].advanced
+            if parse_conn_settings_json(src, ca, cb, ct, cid, cside) is .Some(e0) {
+                let e: ConnEntry = e0
+                ConnEntry.sanitize(mut e, info_adv, w.config)
+                let _ = upsert_channel_conn(mut w, ci, ch, e)
+            } else {
+                not_enough = true
+            }
+        }
+    }
+    w.wireless_version += 1u64
+    w.dirty = true
+    w.rev += 1u64
+    if not_enough { "Not everything could be pasted!" } else { "" }
+}

@@ -1,0 +1,1330 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "north": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm"
+      }
+    },
+    {
+      "when": {
+        "east": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "south": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "west": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "down": "cable"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_arm",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "north": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn"
+      }
+    },
+    {
+      "when": {
+        "east": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "south": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "west": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "down": "block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_conn",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "none",
+        "down": "none",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n0"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "none",
+        "down": "none",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n1"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "cable|block",
+        "down": "none",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n2"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "cable|block",
+        "down": "none",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n3"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "none",
+        "down": "cable|block",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n4"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "none",
+        "down": "cable|block",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n5"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "cable|block",
+        "down": "cable|block",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n6"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "cable|block",
+        "down": "cable|block",
+        "east": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n7"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "none",
+        "down": "none",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n8"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "none",
+        "down": "none",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n9"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "cable|block",
+        "down": "none",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n10"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "cable|block",
+        "down": "none",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n11"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "none",
+        "down": "cable|block",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n12"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "none",
+        "down": "cable|block",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n13"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "none",
+        "west": "cable|block",
+        "down": "cable|block",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n14"
+      }
+    },
+    {
+      "when": {
+        "north": "none",
+        "up": "cable|block",
+        "west": "cable|block",
+        "down": "cable|block",
+        "east": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n15"
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "none",
+        "down": "none",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n0",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "none",
+        "down": "none",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n1",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "cable|block",
+        "down": "none",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n2",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "cable|block",
+        "down": "none",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n3",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "none",
+        "down": "cable|block",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n4",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "none",
+        "down": "cable|block",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n5",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "cable|block",
+        "down": "cable|block",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n6",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "cable|block",
+        "down": "cable|block",
+        "south": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n7",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "none",
+        "down": "none",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n8",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "none",
+        "down": "none",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n9",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "cable|block",
+        "down": "none",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n10",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "cable|block",
+        "down": "none",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n11",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "none",
+        "down": "cable|block",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n12",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "none",
+        "down": "cable|block",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n13",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "none",
+        "north": "cable|block",
+        "down": "cable|block",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n14",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "east": "none",
+        "up": "cable|block",
+        "north": "cable|block",
+        "down": "cable|block",
+        "south": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n15",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "none",
+        "down": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n0",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "none",
+        "down": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n1",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "cable|block",
+        "down": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n2",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "cable|block",
+        "down": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n3",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "none",
+        "down": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n4",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "none",
+        "down": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n5",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "cable|block",
+        "down": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n6",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "cable|block",
+        "down": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n7",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "none",
+        "down": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n8",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "none",
+        "down": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n9",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "cable|block",
+        "down": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n10",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "cable|block",
+        "down": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n11",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "none",
+        "down": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n12",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "none",
+        "down": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n13",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "none",
+        "east": "cable|block",
+        "down": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n14",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "south": "none",
+        "up": "cable|block",
+        "east": "cable|block",
+        "down": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n15",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "none",
+        "down": "none",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n0",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "none",
+        "down": "none",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n1",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "cable|block",
+        "down": "none",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n2",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "cable|block",
+        "down": "none",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n3",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "none",
+        "down": "cable|block",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n4",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "none",
+        "down": "cable|block",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n5",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "cable|block",
+        "down": "cable|block",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n6",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "cable|block",
+        "down": "cable|block",
+        "north": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n7",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "none",
+        "down": "none",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n8",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "none",
+        "down": "none",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n9",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "cable|block",
+        "down": "none",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n10",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "cable|block",
+        "down": "none",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n11",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "none",
+        "down": "cable|block",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n12",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "none",
+        "down": "cable|block",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n13",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "none",
+        "south": "cable|block",
+        "down": "cable|block",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n14",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "west": "none",
+        "up": "cable|block",
+        "south": "cable|block",
+        "down": "cable|block",
+        "north": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_n15",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "none",
+        "south": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_none"
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "none",
+        "south": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_end",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "cable|block",
+        "south": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_end",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "cable|block",
+        "south": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_corner",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "none",
+        "south": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_end",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "none",
+        "south": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_straight",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "cable|block",
+        "south": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_corner",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "cable|block",
+        "south": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_three",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "none",
+        "south": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_end"
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "none",
+        "south": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_corner"
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "cable|block",
+        "south": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_straight"
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "cable|block",
+        "south": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_three",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "none",
+        "south": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_corner",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "none",
+        "south": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_three"
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "none",
+        "east": "cable|block",
+        "south": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_three",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "up": "none",
+        "north": "cable|block",
+        "east": "cable|block",
+        "south": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_u_cross"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "none",
+        "north": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_none"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "none",
+        "north": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_end",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "cable|block",
+        "north": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_end",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "cable|block",
+        "north": "none",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_corner",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "none",
+        "north": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_end",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "none",
+        "north": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_straight",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "cable|block",
+        "north": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_corner",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "cable|block",
+        "north": "cable|block",
+        "west": "none"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_three",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "none",
+        "north": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_end"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "none",
+        "north": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_corner"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "cable|block",
+        "north": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_straight"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "cable|block",
+        "north": "none",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_three",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "none",
+        "north": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_corner",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "none",
+        "north": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_three"
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "none",
+        "east": "cable|block",
+        "north": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_three",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "down": "none",
+        "south": "cable|block",
+        "east": "cable|block",
+        "north": "cable|block",
+        "west": "cable|block"
+      },
+      "apply": {
+        "model": "xnet:block/cable_yellow_cap_d_cross"
+      }
+    }
+  ]
+}

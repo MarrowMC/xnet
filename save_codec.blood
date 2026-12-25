@@ -1,0 +1,385 @@
+namespace xnet
+
+// `XNSV` v1 binary world save codec with IEEE CRC-32 integrity check, strict bounds,
+// and fail-closed decoding (never mutates `w` on error; never persists UI/screen state).
+
+/// Little-endian 4-byte magic word (`"XNSV"`).
+pub const SAVE_MAGIC: u32 = 0x5653_4E58u32
+/// Current `XNSV` format version.
+pub const SAVE_VERSION: u16 = 1u16
+priv const SAVE_MIN_BYTES: u64 = 24u64
+
+/// Failure reason for `decode_world_save`.
+@derive(Copy, Eq)
+pub enum SaveError {
+    /// Input too short or cut off mid-record.
+    Truncated
+    /// Bad magic, unsupported version, or non-zero reserved flags.
+    BadHeader
+    /// Trailing CRC-32 mismatch.
+    BadChecksum
+    /// Out-of-range count, duplicate/invalid field, or trailing garbage.
+    Corrupt
+}
+
+/// Encodes `w` into a self-contained `XNSV` v1 byte buffer with trailing CRC-32.
+pub fn encode_world_save(w: XNetWorld) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_u32_le(SAVE_MAGIC)
+    b.push_u16_le(SAVE_VERSION)
+    b.push_u16_le(0u16)
+    b.push_u32_le(w.next_network_id)
+    b.push_u32_le(w.next_consumer_id)
+    b.push_u64_le(w.rng_state)
+
+    // 1. Blood-range MCP1 component intern table.
+    let comp_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(w.components)
+    let saved_ids: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..comp_ids.len() {
+        let mid: u32 = comp_ids[i]
+        if mid >= component.BLOOD_META_ID_MIN && mid <= component.BLOOD_META_ID_MAX {
+            if component.ComponentInternTable.lookup_by_id(w.components, mid) is .Some(raw) {
+                if raw.len() > 0u64 && raw.len() <= 65535u64 {
+                    saved_ids.push(mid)
+                }
+            }
+        }
+    }
+    b.push_u32_le(saved_ids.len().to_u32())
+    for i in 0u64..saved_ids.len() {
+        let mid: u32 = saved_ids[i]
+        b.push_u32_le(mid)
+        if component.ComponentInternTable.lookup_by_id(w.components, mid) is .Some(raw) {
+            b.push_u32_le(raw.len().to_u32())
+            b.push_bytes(raw)
+        } else {
+            b.push_u32_le(0u32)
+        }
+    }
+
+    // 2. Cables & connectors (including facades).
+    b.push_u32_le(w.cables.len().to_u32())
+    for i in 0u64..w.cables.len() {
+        wr_pos3(mut b, w.cables[i].pos)
+        b.push_byte(CableKind.to_u8(w.cables[i].kind))
+        b.push_byte(CableColor.to_u8(w.cables[i].color))
+        b.push_u32_le(w.cables[i].consumer_id)
+        b.push_byte(w.cables[i].enabled_mask & 0x3Fu8)
+        b.push_byte(if w.cables[i].waterlogged { 1u8 } else { 0u8 })
+        for f in 0u64..6u64 { b.push_byte(ConnType.to_u8(w.cables[i].sides[f])) }
+        wr_str(mut b, w.cables[i].name, MAX_NAME_BYTES)
+        wr_str(mut b, w.cables[i].mimic_state, MAX_MIMIC_BYTES)
+        wr_i64(mut b, w.cables[i].energy)
+        for f in 0u64..6u64 { wr_i64(mut b, w.cables[i].input_from_side[f]) }
+        b.push_byte(w.cables[i].power_in)
+        b.push_u32_le(w.cables[i].pulse_counter)
+        for f in 0u64..6u64 { b.push_byte(w.cables[i].power_out[f]) }
+    }
+
+    // 3. Controllers.
+    b.push_u32_le(w.controllers.len().to_u32())
+    for i in 0u64..w.controllers.len() {
+        wr_pos3(mut b, w.controllers[i].pos)
+        b.push_byte(w.controllers[i].facing)
+        b.push_u32_le(w.controllers[i].network_id)
+        b.push_byte(w.controllers[i].attached_color)
+        wr_i64(mut b, w.controllers[i].energy)
+        b.push_u16_le(w.controllers[i].colors)
+        for fs in 0u64..CTRL_FILTER_SLOTS {
+            wr_item_stack(mut b, w.controllers[i].filter_slots[fs])
+        }
+        for ch in 0u64..MAX_CHANNELS {
+            if ch < w.controllers[i].channels.len() {
+                wr_channel(mut b, w.controllers[i].channels[ch])
+            } else {
+                b.push_byte(0u8)
+            }
+        }
+    }
+
+    // 4. Routers.
+    b.push_u32_le(w.routers.len().to_u32())
+    for i in 0u64..w.routers.len() {
+        wr_pos3(mut b, w.routers[i].pos)
+        b.push_byte(w.routers[i].facing)
+        b.push_u64_le(w.routers[i].owner.hi)
+        b.push_u64_le(w.routers[i].owner.lo)
+        let mn: u64 = if w.routers[i].mappings.len() > MAX_ROUTER_MAPPINGS { MAX_ROUTER_MAPPINGS } else { w.routers[i].mappings.len() }
+        b.push_u16_le(mn.to_u16())
+        for mi in 0u64..mn {
+            wr_pos3(mut b, w.routers[i].mappings[mi].controller_pos)
+            b.push_byte(w.routers[i].mappings[mi].channel)
+            wr_str(mut b, w.routers[i].mappings[mi].published_name, MAX_NAME_BYTES)
+        }
+    }
+
+    // 5. Wireless Routers.
+    b.push_u32_le(w.wireless_routers.len().to_u32())
+    for i in 0u64..w.wireless_routers.len() {
+        wr_pos3(mut b, w.wireless_routers[i].pos)
+        b.push_byte(w.wireless_routers[i].facing)
+        b.push_u64_le(w.wireless_routers[i].owner.hi)
+        b.push_u64_le(w.wireless_routers[i].owner.lo)
+        b.push_byte(if w.wireless_routers[i].public_access { 1u8 } else { 0u8 })
+        wr_i64(mut b, w.wireless_routers[i].energy)
+        b.push_byte(if w.wireless_routers[i].error { 1u8 } else { 0u8 })
+    }
+
+    // 6. Active wireless broadcasts.
+    let wn: u64 = if w.wireless.len() > MAX_WIRELESS_ENTRIES { MAX_WIRELESS_ENTRIES } else { w.wireless.len() }
+    b.push_u32_le(wn.to_u32())
+    for i in 0u64..wn {
+        wr_str(mut b, w.wireless[i].name, MAX_NAME_BYTES)
+        b.push_byte(ChannelType.to_u8(w.wireless[i].ch_type))
+        b.push_u64_le(w.wireless[i].owner.hi)
+        b.push_u64_le(w.wireless[i].owner.lo)
+        wr_pos3(mut b, w.wireless[i].router_pos)
+        wr_i32(mut b, w.wireless[i].age)
+    }
+
+    let crc: u32 = std.hash.crc32(b.view_of())
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an `XNSV` v1 save blob into `w` atomically (leaves `w` untouched on any error).
+pub fn decode_world_save(raw: [u8], mut w: XNetWorld) -> Result<(), SaveError> {
+    if raw.len() < SAVE_MIN_BYTES + 4u64 || raw.len() > SAVE_MAX_BYTES {
+        return .Err(.Truncated)
+    }
+    let body_len: u64 = raw.len() - 4u64
+    let body: [u8] = raw[0u64..body_len]
+    let want_crc: u32 = wire.get_u32_le(raw, body_len)
+    if std.hash.crc32(body) != want_crc {
+        return .Err(.BadChecksum)
+    }
+
+    let c: BinCursor = BinCursor { pos: 0u64 }
+    let .Some(mag) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let .Some(ver) = rd_u16(body, mut c) else { return .Err(.Truncated) }
+    let .Some(flags) = rd_u16(body, mut c) else { return .Err(.Truncated) }
+    if mag != SAVE_MAGIC || ver != SAVE_VERSION || flags != 0u16 {
+        return .Err(.BadHeader)
+    }
+    let .Some(next_net) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let .Some(next_con) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let .Some(rng_st) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+    if next_net == 0u32 || next_con == 0u32 { return .Err(.Corrupt) }
+
+    // 1. Components.
+    let comps: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let .Some(comp_n) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    if comp_n.to_u64() > 65_536u64 { return .Err(.Corrupt) }
+    for _i in 0u32..comp_n {
+        let .Some(mid) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        let .Some(plen_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        let plen: u64 = plen_u.to_u64()
+        if mid < component.BLOOD_META_ID_MIN || mid > component.BLOOD_META_ID_MAX { return .Err(.Corrupt) }
+        if plen == 0u64 || plen > 65535u64 || body_len - c.pos < plen { return .Err(.Corrupt) }
+        let sl: [u8] = body[c.pos..(c.pos + plen)]
+        c.pos += plen
+        if !component.ComponentInternTable.insert_with_id(mut comps, mid, sl) {
+            return .Err(.Corrupt)
+        }
+    }
+
+    // 2. Cables.
+    let .Some(cn_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let cn: u64 = cn_u.to_u64()
+    if cn > MAX_CABLE_NODES { return .Err(.Corrupt) }
+    let cables: Vec<CableNode> = Vec.with_capacity<CableNode>(cn)
+    let seen_cpos: Set<Pos3> = Set.new<Pos3>()
+    let seen_cid: Set<u32> = Set.new<u32>()
+    for _i in 0u64..cn {
+        let .Some(pos) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+        if !seen_cpos.insert(pos) { return .Err(.Corrupt) }
+        let .Some(ku) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        let .Some(kind) = CableKind.from_u8(ku) else { return .Err(.Corrupt) }
+        let .Some(cu) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        let .Some(col) = CableColor.from_u8(cu) else { return .Err(.Corrupt) }
+        let .Some(cid) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        if CableKind.is_connector(kind) {
+            if cid == 0u32 || !seen_cid.insert(cid) { return .Err(.Corrupt) }
+        } else if cid != 0u32 {
+            return .Err(.Corrupt)
+        }
+        let .Some(em) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if (em & 0xC0u8) != 0u8 { return .Err(.Corrupt) }
+        let .Some(wl) = rd_bool(body, mut c) else { return .Err(.Corrupt) }
+        let sides: [ConnType; 6] = [.None; 6]
+        for f in 0u64..6u64 {
+            let .Some(sv) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+            if sv > 2u8 { return .Err(.Corrupt) }
+            sides[f] = ConnType.from_u8(sv)
+        }
+        let .Some(name) = rd_str(body, mut c, MAX_NAME_BYTES) else { return .Err(.Corrupt) }
+        let .Some(mimic) = rd_str(body, mut c, MAX_MIMIC_BYTES) else { return .Err(.Corrupt) }
+        let .Some(en) = rd_i64(body, mut c) else { return .Err(.Truncated) }
+        if en < 0i64 || en > CFG_INT_MAX { return .Err(.Corrupt) }
+        let ifs: [i64; 6] = [0i64; 6]
+        for f in 0u64..6u64 {
+            let .Some(iv) = rd_i64(body, mut c) else { return .Err(.Truncated) }
+            if iv < 0i64 || iv > CFG_INT_MAX { return .Err(.Corrupt) }
+            ifs[f] = iv
+        }
+        let .Some(pin) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if pin > 15u8 { return .Err(.Corrupt) }
+        let .Some(pc) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        let pout: [u8; 6] = [0u8; 6]
+        for f in 0u64..6u64 {
+            let .Some(pv) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+            if pv > 15u8 { return .Err(.Corrupt) }
+            pout[f] = pv
+        }
+        let node: CableNode = CableNode.new(pos, kind, col, cid)
+        node.enabled_mask = em
+        node.waterlogged = wl
+        node.sides = sides
+        node.name = move name
+        node.mimic_state = move mimic
+        node.energy = en
+        node.input_from_side = ifs
+        node.power_in = pin
+        node.pulse_counter = pc
+        node.power_out = pout
+        cables.push(move node)
+    }
+
+    // 3. Controllers.
+    let .Some(kn_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let kn: u64 = kn_u.to_u64()
+    if kn > MAX_MACHINE_NODES { return .Err(.Corrupt) }
+    let ctrls: Vec<ControllerNode> = Vec.with_capacity<ControllerNode>(kn)
+    let seen_kpos: Set<Pos3> = Set.new<Pos3>()
+    for _i in 0u64..kn {
+        let .Some(pos) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+        if !seen_kpos.insert(pos) { return .Err(.Corrupt) }
+        let .Some(fac) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if fac >= 6u8 { return .Err(.Corrupt) }
+        let .Some(nid) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+        let .Some(acol) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if acol >= 4u8 && acol != 255u8 { return .Err(.Corrupt) }
+        let .Some(en) = rd_i64(body, mut c) else { return .Err(.Truncated) }
+        if en < 0i64 || en > CFG_INT_MAX { return .Err(.Corrupt) }
+        let .Some(cols) = rd_u16(body, mut c) else { return .Err(.Truncated) }
+        let fslots: [ItemStack; 4] = [ItemStack.empty(); 4]
+        for fs in 0u64..CTRL_FILTER_SLOTS {
+            let .Some(st) = rd_item_stack(body, mut c) else { return .Err(.Corrupt) }
+            fslots[fs] = st
+        }
+        let chs: Vec<ChannelInfo> = Vec.with_capacity<ChannelInfo>(MAX_CHANNELS)
+        for _ch in 0u64..MAX_CHANNELS {
+            let .Some(ci) = rd_channel(body, mut c) else { return .Err(.Corrupt) }
+            chs.push(move ci)
+        }
+        let node: ControllerNode = ControllerNode.new(pos, fac, if nid == 0u32 { 1u32 } else { nid })
+        node.attached_color = acol
+        node.energy = en
+        node.colors = cols
+        node.filter_slots = fslots
+        node.channels = move chs
+        ctrls.push(move node)
+    }
+
+    // 4. Routers.
+    let .Some(rn_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let rn: u64 = rn_u.to_u64()
+    if rn > MAX_MACHINE_NODES { return .Err(.Corrupt) }
+    let routers: Vec<RouterNode> = Vec.with_capacity<RouterNode>(rn)
+    let seen_rpos: Set<Pos3> = Set.new<Pos3>()
+    for _i in 0u64..rn {
+        let .Some(pos) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+        if !seen_rpos.insert(pos) { return .Err(.Corrupt) }
+        let .Some(fac) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if fac >= 6u8 { return .Err(.Corrupt) }
+        let .Some(ohi) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(olo) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(mn_u) = rd_u16(body, mut c) else { return .Err(.Truncated) }
+        let mn: u64 = mn_u.to_u64()
+        if mn > MAX_ROUTER_MAPPINGS { return .Err(.Corrupt) }
+        let node: RouterNode = RouterNode.new(pos, fac, Uuid128 { hi: ohi, lo: olo })
+        for _m in 0u64..mn {
+            let .Some(cp) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+            let .Some(ch) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+            if ch.to_u64() >= MAX_CHANNELS { return .Err(.Corrupt) }
+            let .Some(pn) = rd_str(body, mut c, MAX_NAME_BYTES) else { return .Err(.Corrupt) }
+            if !pn.is_empty() {
+                node.mappings.push(RouterMapping { controller_pos: cp, channel: ch, published_name: move pn })
+            }
+        }
+        routers.push(move node)
+    }
+
+    // 5. Wireless Routers.
+    let .Some(wrn_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let wrn: u64 = wrn_u.to_u64()
+    if wrn > MAX_MACHINE_NODES { return .Err(.Corrupt) }
+    let wrs: Vec<WirelessRouterNode> = Vec.with_capacity<WirelessRouterNode>(wrn)
+    let seen_wpos: Set<Pos3> = Set.new<Pos3>()
+    for _i in 0u64..wrn {
+        let .Some(pos) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+        if !seen_wpos.insert(pos) { return .Err(.Corrupt) }
+        let .Some(fac) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        if fac >= 6u8 { return .Err(.Corrupt) }
+        let .Some(ohi) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(olo) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(pa) = rd_bool(body, mut c) else { return .Err(.Corrupt) }
+        let .Some(en) = rd_i64(body, mut c) else { return .Err(.Truncated) }
+        if en < 0i64 || en > CFG_INT_MAX { return .Err(.Corrupt) }
+        let .Some(err) = rd_bool(body, mut c) else { return .Err(.Corrupt) }
+        let node: WirelessRouterNode = WirelessRouterNode.new(pos, fac, Uuid128 { hi: ohi, lo: olo })
+        node.public_access = pa
+        node.energy = en
+        node.error = err
+        node.counter = 1i32
+        wrs.push(move node)
+    }
+
+    // 6. Active wireless broadcasts (routing_blob_id is rebound after rebuild_topology).
+    let .Some(wn_u) = rd_u32(body, mut c) else { return .Err(.Truncated) }
+    let wn: u64 = wn_u.to_u64()
+    if wn > MAX_WIRELESS_ENTRIES { return .Err(.Corrupt) }
+    let wlist: Vec<WirelessEntry> = Vec.with_capacity<WirelessEntry>(wn)
+    for _i in 0u64..wn {
+        let .Some(nm) = rd_str(body, mut c, MAX_NAME_BYTES) else { return .Err(.Corrupt) }
+        let .Some(tu) = rd_u8(body, mut c) else { return .Err(.Truncated) }
+        let .Some(ct) = ChannelType.from_u8(tu) else { return .Err(.Corrupt) }
+        let .Some(ohi) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(olo) = rd_u64(body, mut c) else { return .Err(.Truncated) }
+        let .Some(rp) = rd_pos3(body, mut c) else { return .Err(.Truncated) }
+        let .Some(age) = rd_i32(body, mut c) else { return .Err(.Truncated) }
+        if age < 0i32 || age > 1000i32 { return .Err(.Corrupt) }
+        if !nm.is_empty() && ct != .None {
+            wlist.push(WirelessEntry {
+                name: move nm, ch_type: ct, owner: Uuid128 { hi: ohi, lo: olo },
+                router_pos: rp, routing_blob_id: 0u32, age: age,
+            })
+        }
+    }
+
+    if c.pos != body_len { return .Err(.Corrupt) }
+
+    // Commit atomically.
+    w.components = move comps
+    w.cables = move cables
+    w.controllers = move ctrls
+    w.routers = move routers
+    w.wireless_routers = move wrs
+    w.wireless = move wlist
+    w.next_network_id = next_net
+    w.next_consumer_id = next_con
+    w.rng_state = if rng_st == 0u64 { 0x584E_4554_2641_0001u64 } else { rng_st }
+    w.wireless_tick_cnt = WIRELESS_TICK_INTERVAL
+    XNetWorld.rebuild_indices(mut w)
+    rebuild_topology(mut w)
+    // Rebind saved wireless broadcast routing_blob_ids to rebuilt topology.
+    for i in 0u64..w.wireless.len() {
+        if w.wr_by_pos.lookup(w.wireless[i].router_pos) is .Some(wi) {
+            w.wireless[i].routing_blob_id = w.wireless_routers[wi.to_u64()].routing_blob_id
+        }
+    }
+    w.wireless_version += 1u64
+    w.dirty = false
+    w.rev += 1u64
+    .Ok(())
+}
