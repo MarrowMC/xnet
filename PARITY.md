@@ -5,7 +5,7 @@
 - **Pinned Commit SHA:** `8ba5f863a30b9007c3c88b4a2e91cd2cfae2d846`
 - **Upstream License:** MIT (`LICENSE-UPSTREAM`, blob `853b46db127831eb9f8e8a7a8576e41c98619be4`)
 - **Standalone Compat Reference:** `https://github.com/McJtyMods/RFToolsBase` (`26.3_neo`, commit `575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT, `LICENSE-RFTOOLSBASE`)
-- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `include_c_tags: true`, requires `v0.3.9+`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `include_c_tags: true`, requires `v0.3.9+`, verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.25`, unmodified vanilla Minecraft `26.4.1`
 - **Resource namespace:** `xnet` (matches upstream `XNet.MODID`)
 
 ## Summary
@@ -91,4 +91,4 @@
   - `marrow fuse --compile --release`: `2,763,520 B`, `744` assets (`320 c:*` tags), `0` warnings.
   - `marrow fuzz`: `0` violations and `0` traps on CI seed `0x6D6172726F77` (`200x100`, `fault_rate=0.05`) and stress seed `0xC0FFEE1234567890` (`200x100`, `fault_rate=0.25`).
   - `tests/e2e/07_tool_tier_and_facing_720p.json` (`xnet` + `theoneprobe` `v0.0.1`, `1280x720`, `guiScale: 2`, `--strict-input --strict-logs --require-runtime`): `119/119` passed (`0` traps, `0` quarantined).
-- **Release status:** `SHIPPED` (`v0.0.3` pre-release, staged for Marrow `v0.3.9`).
+- **Release status:** `SHIPPED` (`v0.0.4` pre-release, staged for Marrow `v0.3.9`).

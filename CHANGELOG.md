@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-28 v0.0.4
+
+### Highlights
+
+- Fluids are counted correctly when they move between this mod and other mods. Before, amounts could be off by a factor of 81. ([#8](https://github.com/MarrowMC/xnet/pull/8))
+- Energy moves between XNet and mods that use the common energy type of Marrow. ([#8](https://github.com/MarrowMC/xnet/pull/8))
+- Connectors find ports of other mods that belong to no single side. ([#8](https://github.com/MarrowMC/xnet/pull/8))
+
+**Full Changelog**: https://github.com/MarrowMC/xnet/compare/v0.0.3...v0.0.4
+
 ## 2026-12-26 v0.0.3
 
 ### Highlights
