@@ -149,10 +149,41 @@ pub fn live_block_icon_hash(pos: Pos3) -> u64 needs { marrow.WorldRead } {
     if bid.is_empty() || bid == "minecraft:air" { 0u64 } else { prim.id_hash_full(bid) }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn fluid_units_to_mb(units: i64) -> i64 {
+    if units <= 0i64 { 0i64 } else { resource.units_to_mb(units) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fluid_mb_to_whole_units(mb: i64) -> i64 {
+    if mb <= 0i64 { return 0i64 }
+    let max_mb: i64 = std.i64.MAX / resource.FLUID_UNITS_PER_MB
+    let clamped: i64 = if mb > max_mb { max_mb } else { mb }
+    clamped * resource.FLUID_UNITS_PER_MB
+}
+
 priv fn query_port_at(target: Pos3, target_face: u8, domain: u64) -> marrow.PortView needs { marrow.WorldRead } {
-    let f: u8 = if target_face < 6u8 { target_face } else { FACE_NORTH }
-    let from: Pos3 = Pos3.step(target, f)
-    marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(f), domain)
+    if target_face < 6u8 {
+        let from: Pos3 = Pos3.step(target, target_face)
+        return marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(target_face), domain)
+    }
+    if target_face != FACE_NONE { return marrow.port_view_empty() }
+    // `WorldRead` has no direct `port_query_at` op and `port_query_neighbor` rejects `FACE_NONE`.
+    // Probe all 6 faces, preferring an actual `FACE_NONE` endpoint (even if shadowed on one face
+    // such as `FACE_NORTH`), otherwise returning the first present sided endpoint (preferring
+    // accessible ones over `PORT_ACCESS_NONE`) with its resolved `pv.face` preserved.
+    let first_sided: marrow.PortView = marrow.port_view_empty()
+    for f in 0u8..6u8 {
+        let from: Pos3 = Pos3.step(target, f)
+        let pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(f), domain)
+        if pv.present {
+            if pv.face == FACE_NONE { return pv }
+            if !first_sided.present || (first_sided.access == marrow.PORT_ACCESS_NONE && pv.access != marrow.PORT_ACCESS_NONE) {
+                first_sided = pv
+            }
+        }
+    }
+    first_sided
 }
 
 priv fn read_entry_tag_hashes(item_hash: u64, mut out: [u64; 64]) -> u64 needs { marrow.Data } {
@@ -206,8 +237,7 @@ pub layer LiveXnRead(_tag: u8): XnRead needs { marrow.WorldRead, marrow.Data } {
         if pv.present {
             if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
                 let page: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
-                let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-                let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_ITEM, 0u32, mut page)
+                let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ITEM, 0u32, mut page)
                 let lim: u64 = std.num.min(total.to_u64(), std.num.min(64u64, out.len()))
                 for i in 0u64..lim {
                     let sv: marrow.PortSlotView = page[i]
@@ -269,15 +299,22 @@ pub layer LiveXnRead(_tag: u8): XnRead needs { marrow.WorldRead, marrow.Data } {
         if !pv.present { return 0u32 }
         if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
             let page: [marrow.PortSlotView; 16] = [marrow.port_slot_view_empty(); 16]
-            let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_FLUID, 0u32, mut page)
+            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_FLUID, 0u32, mut page)
             let lim: u64 = std.num.min(total.to_u64(), std.num.min(16u64, out.len()))
             for i in 0u64..lim {
-                out[i] = FluidSlot { fluid_hash: page[i].resource_hash, amount: page[i].amount, capacity: page[i].capacity }
+                out[i] = FluidSlot {
+                    fluid_hash: page[i].resource_hash,
+                    amount: fluid_units_to_mb(page[i].amount),
+                    capacity: fluid_units_to_mb(page[i].capacity),
+                }
             }
             return lim.to_u32()
         }
-        out[0u64] = FluidSlot { fluid_hash: pv.resource_hash, amount: pv.amount, capacity: pv.capacity }
+        out[0u64] = FluidSlot {
+            fluid_hash: pv.resource_hash,
+            amount: fluid_units_to_mb(pv.amount),
+            capacity: fluid_units_to_mb(pv.capacity),
+        }
         1u32
     }
     fn energy_info(pos: Pos3, face: u8) -> (bool, i64, i64, bool, bool, u64) {
@@ -287,8 +324,7 @@ pub layer LiveXnRead(_tag: u8): XnRead needs { marrow.WorldRead, marrow.Data } {
         let can_ext: bool = (pv.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
         if (pv.flags & marrow.PORT_FLAG_DYNAMIC) != 0u32 {
             let page: [marrow.PortSlotView; 4] = [marrow.port_slot_view_empty(); 4]
-            let qf: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, qf, marrow.PORT_DOMAIN_ENERGY, 0u32, mut page)
+            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ENERGY, 0u32, mut page)
             if total > 0u32 {
                 let rh: u64 = if page[0u64].resource_hash != 0u64 { page[0u64].resource_hash } else { pv.resource_hash }
                 return (true, page[0u64].amount, page[0u64].capacity, can_ext, can_ins, rh)
@@ -343,8 +379,7 @@ pub layer LiveXnWrite(_tag: u8): XnWrite needs { marrow.WorldRead, marrow.WorldW
         if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
         if pv.present {
-            let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-            return marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, amount, simulate)
+            return marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, amount, simulate)
         }
         let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
             pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
@@ -356,8 +391,7 @@ pub layer LiveXnWrite(_tag: u8): XnWrite needs { marrow.WorldRead, marrow.WorldW
         if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ITEM)
         if pv.present {
-            let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-            return marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, max_amount, simulate)
+            return marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, max_amount, simulate)
         }
         let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
             pos.dim, pos.x, pos.y, pos.z, face, raw_slot,
@@ -369,31 +403,45 @@ pub layer LiveXnWrite(_tag: u8): XnWrite needs { marrow.WorldRead, marrow.WorldW
         if amount <= 0i64 || fluid_hash == 0u64 { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID)
         if !pv.present { return 0i64 }
-        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount, simulate)
+        let req_units: i64 = fluid_mb_to_whole_units(amount)
+        if req_units <= 0i64 { return 0i64 }
+        // Simulate first and clamp to whole mB (* 81) so fractional < 81 droplets are never inserted or duped.
+        let sim_units: i64 = marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, req_units, true)
+        let clamped_sim: i64 = if sim_units > req_units { req_units } else { sim_units }
+        let whole_mb: i64 = fluid_units_to_mb(clamped_sim)
+        if whole_mb <= 0i64 || simulate { return whole_mb }
+        let commit_units: i64 = whole_mb * resource.FLUID_UNITS_PER_MB
+        let moved_units: i64 = marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, commit_units, false)
+        fluid_units_to_mb(moved_units)
     }
     fn fluid_extract(pos: Pos3, face: u8, fluid_hash: u64, max_amount: i64, simulate: bool) -> i64 {
         if max_amount <= 0i64 || fluid_hash == 0u64 { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_FLUID)
         if !pv.present { return 0i64 }
-        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
-        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, max_amount, simulate)
+        let req_units: i64 = fluid_mb_to_whole_units(max_amount)
+        if req_units <= 0i64 { return 0i64 }
+        // Simulate first and clamp to whole mB (* 81) so fractional < 81 droplets stay in the source tank.
+        let sim_units: i64 = marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, req_units, true)
+        let clamped_sim: i64 = if sim_units > req_units { req_units } else { sim_units }
+        let whole_mb: i64 = fluid_units_to_mb(clamped_sim)
+        if whole_mb <= 0i64 || simulate { return whole_mb }
+        let commit_units: i64 = whole_mb * resource.FLUID_UNITS_PER_MB
+        let moved_units: i64 = marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, commit_units, false)
+        fluid_units_to_mb(moved_units)
     }
     fn energy_insert(pos: Pos3, face: u8, res_hash: u64, amount: i64, simulate: bool) -> i64 {
         if amount <= 0i64 { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ENERGY)
         if !pv.present { return 0i64 }
-        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
         let rh: u64 = if pv.resource_hash != 0u64 { pv.resource_hash } else if res_hash != 0u64 { res_hash } else { energy_res_hash() }
-        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, amount, simulate)
+        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, amount, simulate)
     }
     fn energy_extract(pos: Pos3, face: u8, res_hash: u64, max_amount: i64, simulate: bool) -> i64 {
         if max_amount <= 0i64 { return 0i64 }
         let pv: marrow.PortView = query_port_at(pos, face, marrow.PORT_DOMAIN_ENERGY)
         if !pv.present { return 0i64 }
-        let ef: u8 = if pv.face == FACE_NONE { FACE_NONE } else { face }
         let rh: u64 = if pv.resource_hash != 0u64 { pv.resource_hash } else if res_hash != 0u64 { res_hash } else { energy_res_hash() }
-        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, ef, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, max_amount, simulate)
+        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, pv.face, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, max_amount, simulate)
     }
     fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6]) {
         marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, weak, strong)

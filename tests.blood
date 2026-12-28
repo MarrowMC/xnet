@@ -1618,3 +1618,255 @@ test "block_min_tool_tiers_and_machine_placement_facing" {
     // Farther than 2 blocks horizontally stays horizontal even when elevated.
     assert facing_from_entity(p, 0.5f64, 66.0f64, 2.5f64, -180.0f32, false) == FACE_SOUTH
 }
+
+test "PortBus fluid boundary scales by 81 units/mB, preserves <81 droplets, and avoids overflow" {
+    let u: i64 = resource.FLUID_UNITS_PER_MB
+    assert u == 81i64
+    let max_mb: i64 = std.i64.MAX / u
+    assert fluid_mb_to_whole_units(0i64) == 0i64
+    assert fluid_mb_to_whole_units(-5i64) == 0i64
+    assert fluid_mb_to_whole_units(1_000i64) == 81_000i64
+    assert fluid_mb_to_whole_units(max_mb) == max_mb * u
+    assert fluid_mb_to_whole_units(max_mb + 1i64) == max_mb * u
+    assert fluid_mb_to_whole_units(std.i64.MAX) == max_mb * u
+    assert (fluid_mb_to_whole_units(std.i64.MAX) % u) == 0i64
+    assert fluid_units_to_mb(-81i64) == 0i64
+    assert fluid_units_to_mb(80i64) == 0i64
+    assert fluid_units_to_mb(81i64) == 1i64
+    assert fluid_units_to_mb(100i64) == 1i64
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let water: u64 = mc_hash("water")
+    let p_src: Pos3 = pos3(0i32, 10i32, 64i32, 0i32)
+    let p_dst: Pos3 = pos3(0i32, 11i32, 64i32, 0i32)
+    let p_tiny_src: Pos3 = pos3(0i32, 12i32, 64i32, 0i32)
+    let p_tiny_dst: Pos3 = pos3(0i32, 13i32, 64i32, 0i32)
+    let p_dyn: Pos3 = pos3(0i32, 14i32, 64i32, 0i32)
+    let p_big: Pos3 = pos3(0i32, 15i32, 64i32, 0i32)
+
+    let k_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_src.x, p_src.y, p_src.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_dst.x, p_dst.y, p_dst.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_tsrc: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_tiny_src.x, p_tiny_src.y, p_tiny_src.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_tdst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_tiny_dst.x, p_tiny_dst.y, p_tiny_dst.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_dyn: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_dyn.x, p_dyn.y, p_dyn.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_big: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_big.x, p_big.y, p_big.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+
+    // 1000 mB + 37 droplets in src; 500 mB + 25 droplets capacity in dst.
+    assert marrow.sim_port_register_full(s, k_src, 2u16, marrow.PORT_ACCESS_BOTH, water, 0u32, 1_000i64 * u + 37i64, 8_000i64 * u, 0u32)
+    assert marrow.sim_port_register_full(s, k_dst, 2u16, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 500i64 * u + 25i64, 0u32)
+    // 100 droplets (1 mB + 19) for direct fractional extract; 100 droplets capacity for direct fractional insert.
+    assert marrow.sim_port_register_full(s, k_tsrc, 2u16, marrow.PORT_ACCESS_BOTH, water, 0u32, 100i64, 1_000i64, 0u32)
+    assert marrow.sim_port_register_full(s, k_tdst, 2u16, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 100i64, 0u32)
+    // Dynamic multi-slot fluid tank (250 mB + 80 droplets, cap 4000 mB + 10 droplets).
+    assert marrow.sim_port_register_full(s, k_dyn, 2u16, marrow.PORT_ACCESS_BOTH, water, 0u32, 250i64 * u + 80i64, 4_000i64 * u + 10i64, marrow.PORT_FLAG_DYNAMIC)
+    let dyn_slots: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
+        resource_hash: water, amount: 250i64 * u + 80i64, capacity: 4_000i64 * u + 10i64, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC,
+    }]
+    marrow.sim_set_dynamic_port_slots(s, 0i32, p_dyn.x, p_dyn.y, p_dyn.z, FACE_NONE, marrow.PORT_DOMAIN_FLUID, dyn_slots)
+    // Huge capacity tank to verify std.i64.MAX overflow safety without fractional drift.
+    assert marrow.sim_port_register_full(s, k_big, 2u16, marrow.PORT_ACCESS_BOTH, water, 0u32, 2_000i64 * u + 50i64, std.i64.MAX, 0u32)
+
+    provide { marrow.SimHost(s) } {
+        provide { LiveXnRead(0u8), LiveXnWrite(0u8) } {
+            // Static and dynamic reads convert droplets -> whole mB.
+            let out: [FluidSlot; 4] = [FluidSlot { fluid_hash: 0u64, amount: 0i64, capacity: 0i64 }; 4]
+            assert XnRead.read_fluid_slots(p_src, FACE_NORTH, mut out) == 1u32
+            assert out[0u64].fluid_hash == water
+            assert out[0u64].amount == 1_000i64
+            assert out[0u64].capacity == 8_000i64
+
+            assert XnRead.read_fluid_slots(p_dyn, FACE_SOUTH, mut out) == 1u32
+            assert out[0u64].amount == 250i64
+            assert out[0u64].capacity == 4_000i64
+
+            // Logic fluid sensor evaluates in mB (1000 mB, not 81037).
+            let w: XNetWorld = XNetWorld.new()
+            let sn_ge: RsSensor = RsSensor { mode: .Fluid, op: .GreaterOrEqual, amount: 1_000i32, output_color: 1u8, filter: ItemKey.empty() }
+            let sn_gt: RsSensor = RsSensor { mode: .Fluid, op: .Greater, amount: 1_000i32, output_color: 1u8, filter: ItemKey.empty() }
+            assert eval_sensor(w, sn_ge, p_src, FACE_NORTH)
+            assert !eval_sensor(w, sn_gt, p_src, FACE_NORTH)
+
+            // Simulate leaves state untouched.
+            assert XnWrite.fluid_extract(p_tiny_src, FACE_NORTH, water, 10i64, true) == 1i64
+            assert XnWrite.fluid_insert(p_tiny_dst, FACE_NORTH, water, 10i64, true) == 1i64
+
+            // Direct extract of 10 mB from 100 droplets extracts exactly 81, leaving 19.
+            assert XnWrite.fluid_extract(p_tiny_src, FACE_NORTH, water, 10i64, false) == 1i64
+            // Remaining 19 droplets (< 81) are never extracted or destroyed.
+            assert XnWrite.fluid_extract(p_tiny_src, FACE_NORTH, water, 1i64, false) == 0i64
+
+            // Direct insert of 10 mB into 100-droplet tank inserts exactly 81, leaving 19 free.
+            assert XnWrite.fluid_insert(p_tiny_dst, FACE_NORTH, water, 10i64, false) == 1i64
+            // Remaining 19 droplets of free space (< 81) accept 0.
+            assert XnWrite.fluid_insert(p_tiny_dst, FACE_NORTH, water, 1i64, false) == 0i64
+
+            // Atomic move of 1000 mB (default normal connector rate) caps at 500 mB and conserves exact droplets.
+            let moved: i64 = move_fluid_atomic(p_src, FACE_NORTH, p_dst, FACE_NORTH, water, 1_000i64)
+            assert moved == 500i64
+
+            // Overflow-safe std.i64.MAX extract and insert.
+            assert XnWrite.fluid_extract(p_big, FACE_NORTH, water, std.i64.MAX, false) == 2_000i64
+            assert XnWrite.fluid_insert(p_big, FACE_NORTH, water, std.i64.MAX, true) == (std.i64.MAX - 50i64) / u
+        }
+    }
+
+    let .Some(vs) = marrow.sim_port_get(s, k_src) else { assert false
+        return }
+    let .Some(vd) = marrow.sim_port_get(s, k_dst) else { assert false
+        return }
+    assert vs.amount == 500i64 * u + 37i64
+    assert vd.amount == 500i64 * u
+    assert vs.amount + vd.amount == 1_000i64 * u + 37i64
+
+    let .Some(vts) = marrow.sim_port_get(s, k_tsrc) else { assert false
+        return }
+    let .Some(vtd) = marrow.sim_port_get(s, k_tdst) else { assert false
+        return }
+    assert vts.amount == 19i64
+    assert vtd.amount == 81i64
+
+    let .Some(vb) = marrow.sim_port_get(s, k_big) else { assert false
+        return }
+    assert vb.amount == 50i64
+
+    std.sync.Shared.release_mutex<marrow.SimState>(move s)
+}
+
+test "PortBus energy uses canonical marrow:energy hash and adopts neighbor resource_hash" {
+    let canon: u64 = marrow.channel_hash("marrow:energy")
+    let legacy: u64 = marrow.channel_hash("marrow:fe")
+    let custom: u64 = marrow.channel_hash("other:fe")
+    assert ENERGY_RESOURCE_ID == component.KEY_ENERGY
+    assert ENERGY_RESOURCE_ID == "marrow:energy"
+    assert energy_res_hash() == canon
+    assert energy_res_hash() != legacy
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let p_empty: Pos3 = pos3(0i32, 20i32, 64i32, 0i32)
+    let p_custom: Pos3 = pos3(0i32, 21i32, 64i32, 0i32)
+    let p_ctrl: Pos3 = pos3(0i32, 22i32, 64i32, 0i32)
+    let k_empty: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_empty.x, p_empty.y, p_empty.z, FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let k_custom: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_custom.x, p_custom.y, p_custom.z, FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    assert marrow.sim_port_register_full(s, k_empty, 2u16, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 10_000i64, 0u32)
+    assert marrow.sim_port_register_full(s, k_custom, 2u16, marrow.PORT_ACCESS_BOTH, custom, 0u32, 500i64, 10_000i64, 0u32)
+    marrow.sim_set_port_io_request(s, .Some(marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_QUERY,
+        face: FACE_NONE,
+        simulate: false,
+        query_face: FACE_NORTH,
+        dim: 0i32,
+        x: p_ctrl.x,
+        y: p_ctrl.y,
+        z: p_ctrl.z,
+        domain: marrow.PORT_DOMAIN_ENERGY,
+        resource_hash: 0u64,
+        meta_id: 0u32,
+        slot_start: 0u32,
+        amount: 4i64,
+    }))
+
+    provide { marrow.SimHost(s) } {
+        provide { LiveXnWrite(0u8) } {
+            // Empty unfiltered neighbor receives canonical marrow:energy hash.
+            assert XnWrite.energy_insert(p_empty, FACE_NORTH, 0u64, 250i64, false) == 250i64
+            // Non-empty neighbor with a different non-zero hash keeps/adopts its hash on insert and extract.
+            assert XnWrite.energy_insert(p_custom, FACE_NORTH, canon, 300i64, false) == 300i64
+            assert XnWrite.energy_extract(p_custom, FACE_NORTH, 0u64, 200i64, false) == 200i64
+        }
+
+        // Controller sync_energy_port_mirrors and on_port_io QUERY both report canonical marrow:energy.
+        on_init()
+        if marrow.state_try_claim<XnStateBox>() is .Ready { lease } {
+            let sl: [XnLiveState] = std.Box.view_of_mut<XnLiveState>(mut lease.value.inner)
+            let _ = place_controller(mut sl[0u64].world, p_ctrl, FACE_NORTH)
+            sl[0u64].world.controllers[0u64].energy = 1_234i64
+            let cap: i64 = sl[0u64].world.config.controller_max_rf
+            reg_port(mut sl[0u64], p_ctrl, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap)
+            sync_energy_port_mirrors(mut sl[0u64])
+            marrow.state_release<XnStateBox>(move lease)
+        } else {
+            assert false
+        }
+
+        let pv_ctrl: marrow.PortView = query_port_at(p_ctrl, FACE_NORTH, marrow.PORT_DOMAIN_ENERGY)
+        assert pv_ctrl.present && pv_ctrl.resource_hash == canon && pv_ctrl.amount == 1_234i64
+
+        on_port_io()
+        on_shutdown()
+    }
+
+    let .Some(ve) = marrow.sim_port_get(s, k_empty) else { assert false
+        return }
+    assert ve.resource_hash == canon && ve.amount == 250i64
+
+    let .Some(vc) = marrow.sim_port_get(s, k_custom) else { assert false
+        return }
+    assert vc.resource_hash == custom && vc.amount == 600i64
+
+    let .Some(rep) = marrow.sim_take_port_io_reply(s) else { assert false
+        return }
+    assert rep.amount_or_total == 1i64
+    assert rep.slots.len() == 1u64
+    assert rep.slots[0u64].resource_hash == canon
+    assert rep.slots[0u64].amount == 1_234i64
+
+    std.sync.Shared.release_mutex<marrow.SimState>(move s)
+}
+
+test "query_port_at handles FACE_NONE without remapping solely to FACE_NORTH" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let iron: u64 = mc_hash("iron_ingot")
+    let gold: u64 = mc_hash("gold_ingot")
+    let p_east: Pos3 = pos3(0i32, 30i32, 64i32, 0i32)
+    let p_shadow: Pos3 = pos3(0i32, 31i32, 64i32, 0i32)
+    let p_acc: Pos3 = pos3(0i32, 32i32, 64i32, 0i32)
+
+    // 1. Dynamic item endpoint registered ONLY on FACE_EAST.
+    let k_east: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_east.x, p_east.y, p_east.z, FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(s, k_east, 2u16, marrow.PORT_ACCESS_BOTH, iron, 0u32, 7i64, 64i64, marrow.PORT_FLAG_DYNAMIC)
+    let east_slots: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
+        resource_hash: iron, amount: 7i64, capacity: 64i64, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC,
+    }]
+    marrow.sim_set_dynamic_port_slots(s, 0i32, p_east.x, p_east.y, p_east.z, FACE_EAST, marrow.PORT_DOMAIN_ITEM, east_slots)
+
+    // 2. Unsided FACE_NONE endpoint shadowed on FACE_NORTH by a distinct sided endpoint.
+    let k_sh_n: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_shadow.x, p_shadow.y, p_shadow.z, FACE_NORTH, marrow.PORT_DOMAIN_ITEM)
+    let k_sh_u: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_shadow.x, p_shadow.y, p_shadow.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(s, k_sh_n, 2u16, marrow.PORT_ACCESS_NONE, gold, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(s, k_sh_u, 2u16, marrow.PORT_ACCESS_BOTH, iron, 0u32, 12i64, 64i64, 0u32)
+
+    // 3. FACE_DOWN disabled (PORT_ACCESS_NONE) and FACE_UP accessible (PORT_ACCESS_BOTH), no FACE_NONE.
+    let k_ac_d: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_acc.x, p_acc.y, p_acc.z, FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_ac_u: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, p_acc.x, p_acc.y, p_acc.z, FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(s, k_ac_d, 2u16, marrow.PORT_ACCESS_NONE, gold, 0u32, 0i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(s, k_ac_u, 2u16, marrow.PORT_ACCESS_BOTH, iron, 0u32, 5i64, 64i64, 0u32)
+
+    provide { marrow.SimHost(s) } {
+        // FACE_EAST-only endpoint is found via FACE_NONE, not leaked onto FACE_SOUTH.
+        let pv_e: marrow.PortView = query_port_at(p_east, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        assert pv_e.present && pv_e.face == FACE_EAST
+        assert !query_port_at(p_east, FACE_SOUTH, marrow.PORT_DOMAIN_ITEM).present
+        assert !query_port_at(p_east, 6u8, marrow.PORT_DOMAIN_ITEM).present
+        assert !query_port_at(p_east, 200u8, marrow.PORT_DOMAIN_ITEM).present
+
+        // Dynamic slot query with FACE_NONE uses resolved pv.face (FACE_EAST) instead of FACE_NONE.
+        provide { LiveXnRead(0u8) } {
+            let slots: [ExtItemSlot; 8] = [ExtItemSlot { raw_slot: 0u16, stack: ItemStack.empty() }; 8]
+            let n: u32 = XnRead.read_item_slots(p_east, FACE_NONE, mut slots)
+            assert n == 1u32
+            assert slots[0u64].stack.key.hash == iron && slots[0u64].stack.count == 7i64
+        }
+
+        // FACE_NONE wins over a shadowing FACE_NORTH endpoint; explicit FACE_NORTH still returns FACE_NORTH.
+        let pv_u: marrow.PortView = query_port_at(p_shadow, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        assert pv_u.present && pv_u.face == FACE_NONE && pv_u.resource_hash == iron && pv_u.amount == 12i64
+        let pv_n: marrow.PortView = query_port_at(p_shadow, FACE_NORTH, marrow.PORT_DOMAIN_ITEM)
+        assert pv_n.present && pv_n.face == FACE_NORTH && pv_n.resource_hash == gold
+
+        // Accessible sided endpoint is preferred over PORT_ACCESS_NONE when no FACE_NONE exists.
+        let pv_a: marrow.PortView = query_port_at(p_acc, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        assert pv_a.present && pv_a.face == FACE_UP && pv_a.amount == 5i64
+    }
+
+    std.sync.Shared.release_mutex<marrow.SimState>(move s)
+}
