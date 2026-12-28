@@ -122,8 +122,8 @@ pub const WIRELESS_TICK_INTERVAL: i32 = 10i32
 pub const HIGHLIGHT_TICKS: u64 = 100u64
 /// Reach distance squared for server-side GUI validation (`8.0^2 = 64.0`).
 pub const GUI_REACH_SQ: f64 = 64.0f64
-/// Canonical `PortBus` energy resource hash (`xxh64("marrow:fe", 0)`).
-pub const ENERGY_RESOURCE_ID: str = "marrow:fe"
+/// Canonical `PortBus` energy resource ID (`component.KEY_ENERGY`, `"marrow:energy"`).
+pub const ENERGY_RESOURCE_ID: str = component.KEY_ENERGY
 /// Sentinel `i32` for "unset" optional integer fields (count, rate, minmax, extract_amount).
 pub const OPT_NONE_I32: i32 = -2_147_483_647i32
 /// Pending player-slot echo guard TTL in ticks.
@@ -180,10 +180,10 @@ pub fn mc_hash(path: str) -> u64 {
     content.id_hash("minecraft", path)
 }
 
-/// Computes the canonical `PortBus` energy resource hash.
+/// Computes the canonical `PortBus` energy resource hash (`marrow.channel_hash("marrow:energy")`).
 @budget(max_heap_allocs: 0)
 pub fn energy_res_hash() -> u64 {
-    std.hash.xxh64(ENERGY_RESOURCE_ID, 0u64)
+    marrow.channel_hash(ENERGY_RESOURCE_ID)
 }
 
 /// Returns the opposite of a 6-way face (`0..=5`); returns `FACE_NONE` otherwise.
